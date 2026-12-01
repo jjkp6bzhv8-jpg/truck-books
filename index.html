@@ -295,6 +295,7 @@
   <!-- MAINTENANCE TAB — jobs only POINT to receipts; each receipt lives once, in Receipts -->
   <div class="section" id="tab-maint">
     <div id="maintError" class="bills-err" style="display:none"></div>
+    <div id="maintSchedule"></div>
     <div class="card">
       <div class="card-title">🔧 Add a Maintenance Job</div>
       <p style="color:#888;font-size:13px;margin-bottom:12px">Snap the shop invoice or the parts receipt. The receipt is saved in Receipts (counted in the P&amp;L once) and attached to the job here.</p>
@@ -540,6 +541,7 @@
 
     <!-- Signed in stats -->
     <div id="homeStats" style="display:none">
+      <div id="homeMaintDue"></div>
       <div class="home-stat-grid">
         <div class="home-stat">
           <div class="home-stat-label">Total Income</div>
@@ -1615,7 +1617,7 @@ async function scanWithAI(file) {
       headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
       body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 800, messages: [{ role: 'user', content: [
         { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64.split(',')[1] }},
-        { type: 'text', text: 'Read this receipt. Respond ONLY with JSON: {"vendor":"name","date":"MM/DD/YYYY","amount":"45.23","category":"Fuel or Truck Maintenance or Truck Payment or Insurance or Permits & Licensing or Tolls or Meals or Hotel/Lodging or Office/Admin or Phone or Scales/Weigh Stations or Truck Supplies or Tools & Equipment or Other","gallons":"","odometer":"","shop_invoice":false,"mileage":"","work_done":""}. For gallons and odometer: only fill in if this is a Fuel receipt AND the value is clearly printed on the receipt. Otherwise leave as empty string. Use category Truck Maintenance for truck oil, filters, fluids, parts, and repair shop invoices. shop_invoice: true ONLY if this is a repair shop or dealer service invoice (labor/service done on the truck), false for parts stores, truck stops and retail. mileage: the vehicle mileage/odometer printed on a shop invoice, else empty string. work_done: for Truck Maintenance only, a short plain description of the service or parts (e.g. "Oil change, 2 fuel filters"), else empty string.' }
+        { type: 'text', text: 'Read this receipt. Respond ONLY with JSON: {"vendor":"name","date":"MM/DD/YYYY","amount":"45.23","category":"Fuel or Truck Maintenance or Truck Payment or Insurance or Permits & Licensing or Tolls or Meals or Hotel/Lodging or Office/Admin or Phone or Scales/Weigh Stations or Truck Supplies or Tools & Equipment or Other","gallons":"","odometer":"","shop_invoice":false,"mileage":"","work_done":""}. For gallons and odometer: only fill in if this is a Fuel receipt AND the value is clearly printed on the receipt. Otherwise leave as empty string. Use category Truck Maintenance for truck oil, filters, fluids, parts, and repair shop invoices. shop_invoice: true ONLY if this is a repair shop or dealer service invoice (labor/service done on the truck), false for parts stores, truck stops and retail. mileage: the vehicle mileage/odometer printed on a shop invoice, else empty string. work_done: for Truck Maintenance only, a short plain description of the service or parts (e.g. "Oil change, 2 fuel filters"), else empty string. Also add "maint_items": a list of which of these were done or bought, using only these ids: oil (engine oil and/or oil filter), fuel (diesel fuel filters), cabin (cabin air filter), trans (transmission fluid/filter), rear (rear axle/differential fluid), front (front axle/differential fluid), tcase (transfer case fluid), coolant. Empty list if none. Fuel additives and DEF are NOT items.' }
       ]}]})
     });
     const d = await r.json();
@@ -2516,7 +2518,7 @@ async function doSaveReceipt() {
     const up = await upRes.json();
     if (!up.id) { throw new Error('Photo upload did not return a file id'); }
     updateLoading('Saving receipt record...');
-    receipts.unshift({ id, vendor: currentResult.vendor, date: currentResult.date, amount: parseFloat(currentResult.amount), category: currentResult.category, notes: currentResult.notes, gallons: currentResult.gallons || '', odometer: currentResult.odometer || '', mpg: currentResult.mpg || '', photoFileId: up.id, photoThumb: thumb, shopInvoice: (currentResult.shop_invoice === true || currentResult.shop_invoice === 'true'), mileage: currentResult.mileage || '', workDone: currentResult.work_done || '', savedAt: new Date().toISOString() });
+    receipts.unshift({ id, vendor: currentResult.vendor, date: currentResult.date, amount: parseFloat(currentResult.amount), category: currentResult.category, notes: currentResult.notes, gallons: currentResult.gallons || '', odometer: currentResult.odometer || '', mpg: currentResult.mpg || '', photoFileId: up.id, photoThumb: thumb, shopInvoice: (currentResult.shop_invoice === true || currentResult.shop_invoice === 'true'), maintItems: Array.isArray(currentResult.maint_items) ? currentResult.maint_items.filter(x => MAINT_SCHEDULE.some(s => s.id === x)) : [], mileage: currentResult.mileage || '', workDone: currentResult.work_done || '', savedAt: new Date().toISOString() });
     receipts.sort(function(a,b){ var da=parseReceiptDate(a.date,a.savedAt); var db=parseReceiptDate(b.date,b.savedAt); return db-da; });
     const permPromise = fetch(`https://www.googleapis.com/drive/v3/files/${up.id}/permissions`, {
       method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
@@ -2788,6 +2790,7 @@ function renderHome() {
   const el = document.getElementById('homeDate');
   if (el) el.textContent = dateStr;
   if (!token) return;
+  renderHomeMaintDue();
   // This year stats
   const year = now.getFullYear();
   const yearReceipts = allExpenseReceipts().filter(r => new Date(r.savedAt).getFullYear() === year);
@@ -4762,7 +4765,8 @@ function maintFindReceipt(id) {
   const r = receipts.find(x => x.id === id);
   if (r) return r;
   const m = (mixedReceipts || []).find(x => x.id === id);
-  if (m) return { id: m.id, vendor: m.vendor, date: m.date, amount: parseFloat(m.amount) || 0, category: m.category, photoFileId: m.photoFileId, photoThumb: m.photoThumb, savedAt: m.savedAt, mixed: true, shopInvoice: false, mileage: '', workDone: '' };
+  if (m) { const bizText = (m.items || []).filter(i => i.type !== 'personal').map(i => i.name || '').join(', ');
+    return { id: m.id, vendor: m.vendor, date: m.date, amount: parseFloat(m.amount) || 0, category: m.category, photoFileId: m.photoFileId, photoThumb: m.photoThumb, savedAt: m.savedAt, mixed: true, shopInvoice: false, mileage: '', workDone: '', maintItems: maintGuessItems(bizText) }; }
   return null;
 }
 function maintJobOf(receiptId) { return maintData ? maintData.jobs.find(j => (j.receiptIds||[]).includes(receiptId)) : null; }
@@ -4855,11 +4859,13 @@ async function maintCreateJobFromReceipt(r) {
     workDone: r.workDone || '',
     doneBy: r.shopInvoice ? 'Shop' : 'Self',
     shop: r.shopInvoice ? (r.vendor || '') : '',
+    items: maintReceiptItems(r),
     receiptIds: [r.id],
     savedAt: new Date().toISOString()
   };
+  if (!job.workDone && job.items.length) job.workDone = job.items.map(id => MAINT_SCHEDULE.find(s => s.id === id).label).join(', ');
   maintData.jobs.unshift(job);
-  renderMaint();
+  renderMaint(); renderHomeMaintDue();
   if (await maintSave('Maintenance job started ✅')) maintQueueSwift(r);
 }
 
@@ -4874,6 +4880,7 @@ async function maintLinkReceipt(receiptId, jobId, askSwift) {
   if (r && !job.mileage && r.mileage) job.mileage = r.mileage;
   if (r && !job.workDone && r.workDone) job.workDone = r.workDone;
   if (r && r.shopInvoice && job.doneBy !== 'Shop') { job.doneBy = 'Shop'; if (!job.shop) job.shop = r.vendor || ''; }
+  if (r) { job.items = Array.from(new Set((job.items || []).concat(maintReceiptItems(r)))); if (!job.workDone && job.items.length) job.workDone = job.items.map(id => MAINT_SCHEDULE.find(s => s.id === id).label).join(', '); }
   renderMaint(); renderReceipts(); renderMixedReceipts();
   if (await maintSave('Receipt attached ✅') && askSwift && r) maintQueueSwift(r);
 }
@@ -4885,6 +4892,11 @@ async function maintUnlinkReceipt(receiptId) {
   job.receiptIds = job.receiptIds.filter(x => x !== receiptId);
   renderMaint(); renderReceipts(); renderMixedReceipts();
   await maintSave('Receipt taken off the job');
+}
+
+function maintReceiptItems(r) {
+  const fromAi = Array.isArray(r.maintItems) ? r.maintItems : [];
+  return Array.from(new Set(fromAi.concat(maintGuessItems((r.workDone || '') + ' ' + (r.mixed ? '' : (r.vendor || ''))))));
 }
 
 // ── Attach pop-up: receipt → pick a job ──
@@ -4972,7 +4984,7 @@ function maintForgetReceipt(receiptId) {
 async function maintNewEmptyJob() {
   if (!maintLoaded) return showToast('Maintenance jobs never loaded — refresh first');
   const t = new Date();
-  const job = { id: 'job_' + Date.now(), date: String(t.getMonth()+1).padStart(2,'0') + '/' + String(t.getDate()).padStart(2,'0') + '/' + t.getFullYear(), mileage: '', workDone: '', doneBy: 'Self', shop: '', receiptIds: [], savedAt: t.toISOString() };
+  const job = { id: 'job_' + Date.now(), date: String(t.getMonth()+1).padStart(2,'0') + '/' + String(t.getDate()).padStart(2,'0') + '/' + t.getFullYear(), mileage: '', workDone: '', doneBy: 'Self', shop: '', items: [], receiptIds: [], savedAt: t.toISOString() };
   maintData.jobs.unshift(job);
   renderMaint();
   if (await maintSave()) maintOpenPick(job.id);
@@ -5029,6 +5041,16 @@ function maintOdoStart(jobId, from) { maintOdoJobId = jobId; document.getElement
 async function handleOdoPhoto(input) {
   const file = input.files[0];
   input.value = '';
+  if (file && maintMilesSource === 'truck') {
+    maintMilesSource = null;
+    showLoading('Reading odometer...');
+    let miles = '';
+    try { miles = await maintReadOdometer(file); } catch(e) { console.error(e); }
+    hideLoading();
+    if (miles) { if (confirm('Odometer reads ' + Number(miles).toLocaleString() + ' mi. Save that?')) maintSetCurrentMiles(miles); }
+    else { showToast('Could not read the odometer — type it instead'); maintMilesType(); }
+    return;
+  }
   if (!file || !maintOdoJobId) return;
   const jobId = maintOdoJobId; maintOdoJobId = null;
   const job = maintData.jobs.find(j => j.id === jobId);
@@ -5096,6 +5118,8 @@ function renderMaint() {
   const q = (document.getElementById('maintSearchInput')?.value || '').trim().toLowerCase();
   let jobs = maintData.jobs.slice().sort((a,b) => parseReceiptDate(b.date, b.savedAt) - parseReceiptDate(a.date, a.savedAt));
   if (q) jobs = jobs.filter(j => [j.workDone, j.shop, j.doneBy, j.date, j.mileage].concat(maintJobReceipts(j).map(r => r.vendor)).join(' ').toLowerCase().includes(q));
+  const schedEl = document.getElementById('maintSchedule');
+  if (schedEl) schedEl.innerHTML = maintLoaded ? maintScheduleCardHtml(false) : '';
   if (!jobs.length) { el.innerHTML = '<div class="empty"><div class="empty-icon">🔧</div><p>' + (q ? 'No jobs match.' : 'No maintenance jobs yet.<br>Scan your first invoice or receipt above.') + '</p></div>'; return; }
   const inputStyle = 'width:100%;background:#0d0d0d;border:1px solid #333;border-radius:6px;padding:8px;color:#f0f0f0;font-size:13px';
   el.innerHTML = jobs.map(j => {
@@ -5127,6 +5151,7 @@ function renderMaint() {
       + (recs.length ? '<div style="margin-top:8px">' + recRows + '</div>' : '<div style="color:#f0a500;font-size:12px;margin-top:8px">⚠️ No receipt on this job yet — add one for warranty / DOT proof.</div>')
       + (missingMiles ? '<div style="margin-top:8px;font-size:12px;color:#f0a500">📷 Snap the dash odometer to fill in mileage: <button class="bill-small-btn" onclick="maintOdoStart(\'' + j.id + '\',\'camera\')">Camera</button> <button class="bill-small-btn" onclick="maintOdoStart(\'' + j.id + '\',\'library\')">Library</button></div>' : '')
       + (j.odoPhotoFileId ? '<div style="margin-top:6px"><button class="bill-small-btn" onclick="maintViewDrivePhoto(\'' + j.odoPhotoFileId + '\')">📷 View odometer photo</button></div>' : '')
+      + maintItemsHtml(j)
       + editForm
       + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">'
       + '<button class="bill-small-btn" onclick="maintStartScan(\'' + j.id + '\',\'receipts\')">📷 Add Receipt</button>'
@@ -5136,6 +5161,165 @@ function renderMaint() {
       + '<button class="bill-small-btn" style="color:#e94560" onclick="maintDeleteJob(\'' + j.id + '\')">🗑️ Delete Job</button>'
       + '</div></div>';
   }).join('');
+}
+
+// ══════════════════════════════════════════════════════════════
+// ── F-350 MAINTENANCE SCHEDULE / REMINDERS ──
+// Scott's own intervals (towing). Each job lists which items it covered (job.items).
+// "Due" = last job that covered the item + interval, by miles OR months, whichever comes first.
+// Truck info + current mileage live in maintenance.json (maintData.truck).
+// ══════════════════════════════════════════════════════════════
+const MAINT_SCHEDULE = [
+  { id: 'oil',     label: 'Oil & filter',               miles: 5000,  months: 12, note: 'Also drain the water separator, check the engine air filter and the belt.' },
+  { id: 'fuel',    label: 'Both fuel filters',          miles: 10000, months: 6 },
+  { id: 'cabin',   label: 'Cabin air filter',           miles: 20000 },
+  { id: 'trans',   label: 'Transmission fluid & filter', miles: 30000 },
+  { id: 'rear',    label: 'Rear axle fluid',            miles: 30000 },
+  { id: 'front',   label: 'Front axle fluid',           miles: 50000, note: 'Change early if the truck goes through deep water.' },
+  { id: 'tcase',   label: 'Transfer case fluid',        miles: 60000 },
+  { id: 'coolant', label: 'Coolant (both systems)',     miles: 45000, firstMiles: 60000, months: 36 }
+];
+const MAINT_KEYWORDS = {
+  oil: /\b(oil change|motor oil|engine oil|oil filter|15w|10w|5w-?\d0|lof|lube.?oil)/i,
+  fuel: /fuel filter|fuel\/water|water separator filter|fd-?4\d|fuel conditioning/i,
+  cabin: /cabin/i,
+  trans: /trans(mission)? (fluid|filter|service|flush)|mercon|atf/i,
+  rear: /rear (axle|diff|differential|end)|75w-?140|gear oil/i,
+  front: /front (axle|diff|differential)/i,
+  tcase: /transfer case/i,
+  coolant: /coolant|antifreeze|anti-freeze/i
+};
+function maintGuessItems(text) {
+  const t = String(text || '');
+  return MAINT_SCHEDULE.filter(s => MAINT_KEYWORDS[s.id] && MAINT_KEYWORDS[s.id].test(t)).map(s => s.id);
+}
+function maintTruck() {
+  if (!maintData) maintData = maintFresh();
+  if (!maintData.truck) maintData.truck = { name: '2026 F-350 Dually', startMiles: 0, startDate: '11/30/2026', currentMiles: 0, milesDate: '11/30/2026' };
+  return maintData.truck;
+}
+function maintCurrentMiles() {
+  const t = maintTruck();
+  const jobMax = Math.max(0, ...maintData.jobs.map(j => parseFloat(j.mileage) || 0));
+  return Math.max(parseFloat(t.currentMiles) || 0, jobMax, parseFloat(t.startMiles) || 0);
+}
+function maintAddMonths(date, m) { const d = new Date(date); d.setMonth(d.getMonth() + m); return d; }
+function maintItemStatus(item) {
+  const t = maintTruck();
+  const cur = maintCurrentMiles();
+  const done = maintData.jobs.filter(j => (j.items || []).includes(item.id))
+    .sort((a, b) => (parseFloat(b.mileage) || 0) - (parseFloat(a.mileage) || 0) || parseReceiptDate(b.date, b.savedAt) - parseReceiptDate(a.date, a.savedAt));
+  const last = done[0] || null;
+  const lastMiles = last ? (parseFloat(last.mileage) || parseFloat(t.startMiles) || 0) : (parseFloat(t.startMiles) || 0);
+  const lastDate = last ? parseReceiptDate(last.date, last.savedAt) : parseReceiptDate(t.startDate, null);
+  const interval = (!last && item.firstMiles) ? item.firstMiles : item.miles;
+  const dueMiles = lastMiles + interval;
+  const milesLeft = dueMiles - cur;
+  const dueDate = item.months ? maintAddMonths(lastDate, item.months) : null;
+  const daysLeft = dueDate ? Math.round((dueDate - new Date()) / 86400000) : null;
+  const soonMiles = Math.max(500, interval * 0.1);
+  let status = 'ok';
+  if (milesLeft <= 0 || (daysLeft !== null && daysLeft <= 0)) status = 'overdue';
+  else if (milesLeft <= soonMiles || (daysLeft !== null && daysLeft <= 30)) status = 'soon';
+  return { item, last, lastMiles, dueMiles, milesLeft, dueDate, daysLeft, status };
+}
+function maintAllStatus() { return MAINT_SCHEDULE.map(maintItemStatus); }
+function maintStatusLine(st) {
+  const mi = n => Math.round(n).toLocaleString();
+  let due = 'Due at ' + mi(st.dueMiles) + ' mi';
+  if (st.dueDate) due += ' or ' + (st.dueDate.getMonth()+1) + '/' + st.dueDate.getDate() + '/' + st.dueDate.getFullYear();
+  let left;
+  if (st.status === 'overdue') left = st.milesLeft <= 0 ? 'OVERDUE by ' + mi(-st.milesLeft) + ' mi' : 'OVERDUE by date';
+  else left = mi(st.milesLeft) + ' mi to go' + (st.daysLeft !== null ? ' · ' + st.daysLeft + ' days' : '');
+  const lastTxt = st.last ? 'Last done ' + maintEsc(st.last.date) + (st.last.mileage ? ' at ' + mi(parseFloat(st.last.mileage)) + ' mi' : '') : 'Not done yet';
+  return { due, left, lastTxt };
+}
+function maintStatusColor(s) { return s === 'overdue' ? '#e94560' : s === 'soon' ? '#f0a500' : '#2ed573'; }
+
+function maintScheduleCardHtml(onlyDue) {
+  if (!maintData) return '';
+  const t = maintTruck();
+  const all = maintAllStatus();
+  const list = onlyDue ? all.filter(s => s.status !== 'ok') : all;
+  const next = all.filter(s => s.status === 'ok').sort((a, b) => a.milesLeft - b.milesLeft)[0];
+  const rows = list.map(st => {
+    const l = maintStatusLine(st);
+    const c = maintStatusColor(st.status);
+    return '<div style="border-top:1px solid #222;padding:9px 0">'
+      + '<div style="display:flex;justify-content:space-between;gap:8px"><span style="color:#f0f0f0;font-size:14px;font-weight:600">' + (st.status === 'overdue' ? '🔴 ' : st.status === 'soon' ? '🟡 ' : '🟢 ') + st.item.label + '</span><span style="color:' + c + ';font-size:12px;font-weight:700;text-align:right">' + l.left + '</span></div>'
+      + '<div style="color:#777;font-size:12px;margin-top:2px">' + l.due + ' · ' + l.lastTxt + '</div>'
+      + (st.item.note && !onlyDue ? '<div style="color:#555;font-size:11px;margin-top:2px">' + st.item.note + '</div>' : '')
+      + '</div>';
+  }).join('');
+  const header = '<div style="font-size:12px;color:#888;margin-bottom:6px">' + maintEsc(t.name) + ' · ' + maintCurrentMiles().toLocaleString() + ' mi'
+    + (t.milesDate ? ' <span style="color:#555">(as of ' + maintEsc(t.milesDate) + ')</span>' : '') + '</div>'
+    + '<div style="display:flex;gap:6px;margin-bottom:6px"><button class="bill-small-btn" onclick="maintMilesStart(\'camera\')">📷 Update mileage</button><button class="bill-small-btn" onclick="maintMilesStart(\'library\')">From Library</button><button class="bill-small-btn" onclick="maintMilesType()">Type it</button></div>';
+  if (onlyDue) {
+    return '<div class="card" style="border-color:' + (list.some(s => s.status === 'overdue') ? '#e94560' : list.length ? '#f0a500' : '#2a2a2a') + '">'
+      + '<div class="card-title">🔧 Truck Maintenance</div>' + header
+      + (list.length ? rows : '<div style="color:#2ed573;font-size:13px;padding:6px 0">✅ Nothing due right now.' + (next ? ' Next up: ' + next.item.label + ' in ' + Math.round(next.milesLeft).toLocaleString() + ' mi.' : '') + '</div>')
+      + '<button class="bill-small-btn" style="margin-top:8px" onclick="switchTab(\'maint\',\'\')">See full schedule</button></div>';
+  }
+  return '<div class="card"><div class="card-title">📋 Maintenance Schedule</div>' + header + rows + '</div>';
+}
+function renderHomeMaintDue() {
+  const el = document.getElementById('homeMaintDue');
+  if (!el) return;
+  el.innerHTML = (token && maintLoaded) ? maintScheduleCardHtml(true) : '';
+}
+
+// ── Current mileage: snap the dash (AI reads it) or type it ──
+let maintMilesSource = null;
+function maintMilesStart(from) { maintMilesSource = 'truck'; maintOdoJobId = null; document.getElementById(from === 'library' ? 'maintOdoLibrary' : 'maintOdoCamera').click(); }
+async function maintSetCurrentMiles(miles) {
+  const t = maintTruck();
+  const old = { m: t.currentMiles, d: t.milesDate };
+  const n = parseFloat(String(miles).replace(/[^0-9.]/g, ''));
+  if (!(n >= 0)) return showToast('That mileage did not look right');
+  if (n < maintCurrentMiles() - 50 && !confirm(n.toLocaleString() + ' mi is LOWER than the ' + maintCurrentMiles().toLocaleString() + ' mi already on file. Save it anyway?')) return;
+  const d = new Date();
+  t.currentMiles = n; t.milesDate = String(d.getMonth()+1).padStart(2,'0') + '/' + String(d.getDate()).padStart(2,'0') + '/' + d.getFullYear();
+  if (!(await maintSave('Mileage updated: ' + n.toLocaleString() + ' ✅'))) { t.currentMiles = old.m; t.milesDate = old.d; }
+  renderMaint(); renderHomeMaintDue();
+}
+function maintMilesType() {
+  if (!maintLoaded) return showToast('Maintenance jobs never loaded — refresh first');
+  const v = prompt('Current odometer miles:', String(maintCurrentMiles() || ''));
+  if (v !== null && v.trim()) maintSetCurrentMiles(v);
+}
+async function maintReadOdometer(file) {
+  const key = localStorage.getItem('tb_key');
+  if (!key) throw new Error('Add your API key in Settings');
+  const b64 = await compress(file, 1000, 0.8);
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+    body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 100, messages: [{ role: 'user', content: [
+      { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64.split(',')[1] }},
+      { type: 'text', text: 'This is a truck dashboard. Read the ODOMETER (total miles, not a trip meter). Respond ONLY with JSON: {"odometer":"487250"}. Digits only. If you cannot clearly read it, use an empty string.' }
+    ]}]})
+  });
+  const d = await r.json();
+  if (d.error) throw new Error(d.error.message || 'API error');
+  return String(JSON.parse(d.content[0].text.replace(/```json|```/g,'').trim()).odometer || '').replace(/[^0-9]/g, '');
+}
+
+// ── Items checked on a job ──
+async function maintToggleItem(jobId, itemId, on) {
+  const job = maintData.jobs.find(j => j.id === jobId);
+  if (!job) return;
+  job.items = (job.items || []).filter(x => x !== itemId);
+  if (on) job.items.push(itemId);
+  renderHomeMaintDue();
+  await maintSave();
+}
+function maintItemsHtml(job) {
+  const items = job.items || [];
+  return '<div style="margin-top:8px"><div style="color:#666;font-size:10px;text-transform:uppercase;margin-bottom:4px">What was done (tap to fix)</div><div style="display:flex;flex-wrap:wrap;gap:6px">'
+    + MAINT_SCHEDULE.map(s => {
+      const on = items.includes(s.id);
+      return '<button onclick="maintToggleItem(\'' + job.id + '\',\'' + s.id + '\',' + (!on) + ').then(renderMaint)" style="border-radius:14px;padding:5px 10px;font-size:12px;cursor:pointer;border:1px solid ' + (on ? '#2ed573' : '#333') + ';background:' + (on ? '#14301f' : '#111') + ';color:' + (on ? '#2ed573' : '#777') + '">' + (on ? '✓ ' : '') + s.label + '</button>';
+    }).join('') + '</div></div>';
 }
 
 // ══════════════════════════════════════════════════════════════
