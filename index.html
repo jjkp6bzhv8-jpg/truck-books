@@ -1037,8 +1037,14 @@
       <button class="btn btn-red" id="eldShrinkBtn" onclick="shrinkEldPreviews()">🚀 Speed Up ELD Saves</button>
     </div>
     <div class="card">
+      <div class="card-title">🚀 Speed Up Receipt Saves</div>
+      <p style="font-size:13px;color:#666;margin-bottom:8px;line-height:1.6">One-time fix for slow receipt saves. Makes the small in-app previews smaller. Your full-quality receipt photos in Google Drive are NOT touched, and a backup copy of your receipt list is saved to Drive first. Any receipt without its own photo in Drive is left as-is.</p>
+      <div id="receiptShrinkStatus" style="font-size:13px;color:#2ed573;margin-bottom:8px;display:none;line-height:1.6"></div>
+      <button class="btn btn-red" id="receiptShrinkBtn" onclick="shrinkReceiptPreviews()">🚀 Speed Up Receipt Saves</button>
+    </div>
+    <div class="card">
       <div class="card-title">⚡ Optimize Data</div>
-      <p style="font-size:13px;color:#666;margin-bottom:8px;line-height:1.6">Shrinks thumbnails stored in your receipts, ELD logs, settlements, and BOLs. Fixes slow loading and missing data on weak signal. Your photos in Google Drive are NOT affected.</p>
+      <p style="font-size:13px;color:#666;margin-bottom:8px;line-height:1.6">Shrinks thumbnails stored in your settlements and BOLs. (Receipts and ELD logs have their own Speed Up buttons above.) Fixes slow loading and missing data on weak signal. Your photos in Google Drive are NOT affected.</p>
       <div id="optimizeStatus" style="font-size:13px;color:#2ed573;margin-bottom:8px;display:none"></div>
       <button class="btn btn-red" id="optimizeBtn" onclick="optimizeData()">⚡ Optimize Now</button>
     </div>
@@ -2343,6 +2349,25 @@ function compressThumb(file) {
   return compress(file, 800, 0.75);
 }
 
+// Receipt list preview — kept small because receipts.json is re-uploaded on every save.
+// The full-quality photo always lives in Drive as its own file (photoFileId).
+function compressReceiptPreview(file) {
+  return compress(file, 600, 0.6);
+}
+
+// Tap a receipt picture: show the preview right away, then swap in the full Drive photo when it arrives
+async function openReceiptFull(id) {
+  const r = receipts.find(x => x.id === id);
+  if (!r) return;
+  if (r.photoThumb) openFullImg(r.photoThumb);
+  if (!r.photoFileId || !token) return;
+  try {
+    const full = await fetchDriveImageAsDataUrl(r.photoFileId);
+    const overlay = document.getElementById('fullImgOverlay');
+    if (full && overlay.classList.contains('open')) document.getElementById('fullImgEl').src = full;
+  } catch(e) { console.error('Full receipt photo fetch failed', e); }
+}
+
 // ELD list preview — kept small because eld_logs.json is re-uploaded on every save.
 // The full-quality photo always lives in Drive as its own file (photoFileId).
 function compressEldPreview(file) {
@@ -2385,7 +2410,7 @@ async function doSaveReceipt() {
     // Full-res for Drive upload, small thumb for JSON (keeps receipts.json fast to load)
     const [fullRes, thumb] = await Promise.all([
       compress(currentPhotoBlob, 1200, 0.75),
-      compressThumb(currentPhotoBlob)
+      compressReceiptPreview(currentPhotoBlob)
     ]);
     const photoBlob = await fetch(fullRes).then(r => r.blob());
     const form = new FormData();
@@ -2451,7 +2476,7 @@ function renderReceipts() {
         <div class="receipt-amount">$${fmt(r.amount)}</div>
       </div>
       <div class="receipt-detail" id="d${r.id}">
-        ${r.photoThumb ? `<img class="receipt-full-img" src="${r.photoThumb}" onclick="event.stopPropagation();openFullImg(this.src)">` : ''}
+        ${r.photoThumb ? `<img class="receipt-full-img" src="${r.photoThumb}" onclick="event.stopPropagation();openReceiptFull('${r.id}')">` : ''}
         ${r.photoFileId ? `<a href="https://drive.google.com/file/d/${r.photoFileId}/view" target="_blank" style="display:block;text-align:center;color:#e94560;font-size:13px;margin-bottom:10px">📎 View Full Photo in Google Drive</a>` : ''}
         <div class="receipt-detail-row"><span class="receipt-detail-label">Vendor</span><span class="receipt-detail-value">${r.vendor}</span></div>
         <div class="receipt-detail-row"><span class="receipt-detail-label">Date</span><span class="receipt-detail-value">${r.date}</span></div>
@@ -3063,8 +3088,9 @@ async function exportReceiptPhotos() {
   if (cat !== 'all') list = list.filter(r => r.category === cat);
   list = list.slice().sort((a, b) => parseReceiptDate(a.date, a.savedAt) - parseReceiptDate(b.date, b.savedAt));
 
-  const withPhoto = list.filter(r => r.photoThumb);
+  const withPhoto = list.filter(r => r.photoFileId || r.photoThumb);
   const skipped = list.length - withPhoto.length;
+  let usedPreview = 0;
 
   if (!withPhoto.length) {
     showToast(skipped ? `${skipped} receipt(s) have no saved photo` : 'No receipts found for this range');
@@ -3106,18 +3132,29 @@ async function exportReceiptPhotos() {
       const availW = pageW - margin * 2;
       const availH = pageH - imgTop - margin;
 
-      const { w, h } = await imgDims(r.photoThumb);
+      // Use the full-quality photo from Drive; fall back to the in-app preview only if Drive can't be reached
+      let imgData = null;
+      if (r.photoFileId && token) {
+        try { imgData = await fetchDriveImageAsDataUrl(r.photoFileId); } catch (err) { console.error('Receipt export Drive fetch failed', err); }
+      }
+      if (!imgData) { imgData = r.photoThumb; if (imgData) usedPreview++; }
+      if (!imgData) continue;
+
+      const { w, h } = await imgDims(imgData);
       let drawW = availW, drawH = (h / w) * drawW;
       if (drawH > availH) { drawH = availH; drawW = (w / h) * drawH; }
       const x = margin + (availW - drawW) / 2;
 
-      doc.addImage(r.photoThumb, 'JPEG', x, imgTop, drawW, drawH);
+      doc.addImage(imgData, 'JPEG', x, imgTop, drawW, drawH);
     }
 
     const fname = `TruckBooks_Receipts_${from || 'all'}_to_${to || 'all'}.pdf`;
     doc.save(fname);
     hideLoading();
-    showToast(skipped ? `Done. ${skipped} receipt(s) skipped (no photo saved)` : 'PDF saved');
+    let msg = 'PDF saved';
+    if (skipped) msg += `. ${skipped} receipt(s) skipped (no photo saved)`;
+    if (usedPreview) msg += `. ${usedPreview} used lower-quality preview (Drive photo unavailable)`;
+    showToast(msg);
   } catch (e) {
     hideLoading();
     showToast('Error building PDF: ' + e.message);
@@ -4230,7 +4267,7 @@ async function recoverReceipts() {
         const result = JSON.parse(aiData.content[0].text.replace(/```json|```/g, '').trim());
 
         // Make small thumbnail
-        const thumb = await compressThumb(blob);
+        const thumb = await compressReceiptPreview(blob);
 
         const id = file.id + '_recovered';
         // Remove existing entry for this photo if present
@@ -4421,6 +4458,65 @@ async function shrinkEldPreviews() {
   }
 }
 
+// ── SPEED UP RECEIPT SAVES ──
+// Shrinks the preview copies stored inside receipts.json. Safety rules (same as ELD):
+//  1. Refuses to run unless the receipt list loaded successfully.
+//  2. Saves a dated backup copy of receipts.json to Drive BEFORE changing anything; stops if the backup fails.
+//  3. Only shrinks a preview after confirming that receipt's full photo file still exists in Drive.
+//     Receipts without one keep their preview untouched, since it's the only copy.
+//  4. Never deletes anything.
+async function shrinkReceiptPreviews() {
+  if (!token) return showToast('Sign in to Google Drive first');
+  if (!receiptsLoaded) return showToast('Receipts did not load — refresh and try again');
+  const btn = document.getElementById('receiptShrinkBtn');
+  const status = document.getElementById('receiptShrinkStatus');
+  const setStatus = m => { status.textContent = m; };
+  btn.disabled = true; btn.textContent = 'Working...';
+  status.style.display = 'block';
+
+  try {
+    // 1. Backup
+    setStatus('Saving backup copy of your receipt list to Drive...');
+    const stamp = new Date().toISOString().slice(0,10);
+    const backupForm = new FormData();
+    backupForm.append('metadata', new Blob([JSON.stringify({ name: 'receipts_backup_' + stamp + '.json', parents: [folderId] })], { type: 'application/json' }));
+    backupForm.append('file', new Blob([JSON.stringify(receipts)], { type: 'application/json' }));
+    const bRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: backupForm });
+    if (!bRes.ok) throw new Error('Backup failed (' + bRes.status + ') — nothing was changed');
+    const bJson = await bRes.json();
+    if (!bJson.id) throw new Error('Backup did not confirm — nothing was changed');
+
+    // 2. Shrink previews (only where the full Drive photo is confirmed to exist)
+    const before = JSON.stringify(receipts).length;
+    let shrunk = 0, keptNoDrive = 0;
+    for (let i = 0; i < receipts.length; i++) {
+      const r = receipts[i];
+      if (!r.photoThumb) continue;
+      if (r.photoThumb.length <= 60000) continue; // already small
+      setStatus('Shrinking previews... ' + (i + 1) + ' of ' + receipts.length);
+      if (!r.photoFileId) { keptNoDrive++; continue; }
+      let exists = false;
+      try { const f = await driveGet('files/' + r.photoFileId + '?fields=id,trashed'); exists = !!(f && f.id && !f.trashed); } catch(e) { exists = false; }
+      if (!exists) { keptNoDrive++; continue; }
+      const blob = await fetch(r.photoThumb).then(x => x.blob());
+      const small = await compressReceiptPreview(blob);
+      if (small && small.length < r.photoThumb.length) { r.photoThumb = small; shrunk++; }
+    }
+
+    // 3. Save
+    if (shrunk) { setStatus('Saving...'); await saveIndex(); }
+    const after = JSON.stringify(receipts).length;
+    const mb = n => (n / 1048576).toFixed(1);
+    setStatus('✅ Done. Receipt list went from ' + mb(before) + ' MB to ' + mb(after) + ' MB. ' + shrunk + ' previews shrunk. All ' + receipts.length + ' receipts still there.' + (keptNoDrive ? ' ' + keptNoDrive + ' receipt(s) left as-is (no Drive photo found).' : '') + ' Backup saved as receipts_backup_' + stamp + '.json.');
+    btn.textContent = '✅ Done';
+    renderReceipts();
+  } catch (e) {
+    console.error('shrinkReceiptPreviews error', e);
+    setStatus('❌ ' + e.message);
+    btn.disabled = false; btn.textContent = '🚀 Speed Up Receipt Saves';
+  }
+}
+
 // ── OPTIMIZE DATA ──
 async function optimizeData() {
   if (!token) return showToast('Sign in to Google Drive first');
@@ -4452,16 +4548,8 @@ async function optimizeData() {
   }
 
   try {
-    // Optimize receipts
-    setStatus('Optimizing receipts...');
+    // Receipts are handled by "Speed Up Receipt Saves" (shrinkReceiptPreviews), which backs up first
     let changed = false;
-    for (let i = 0; i < receipts.length; i++) {
-      if (receipts[i].photoThumb && receipts[i].photoThumb.length > 20000) {
-        receipts[i].photoThumb = await recompressThumbFromDataUrl(receipts[i].photoThumb);
-        changed = true;
-      }
-    }
-    if (changed) { setStatus('Saving receipts...'); await saveIndex(); }
 
     // ELD logs are handled by "Speed Up ELD Saves" (shrinkEldPreviews), which backs up first
 
