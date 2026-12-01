@@ -2507,7 +2507,7 @@ function parseReceiptDate(dateStr, fallback) {
 
 function filteredReceipts() {
   const now = new Date();
-  return receipts.filter(r => {
+  return allExpenseReceipts().filter(r => {
     const d = parseReceiptDate(r.date, r.savedAt);
     if (activeFilter === 'year') return d.getFullYear() === now.getFullYear();
     if (activeFilter === 'month') return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
@@ -2619,7 +2619,7 @@ function renderPL() {
       const cat = entry[0], amt = entry[1];
       const pct = totalExpenses > 0 ? Math.round(amt/totalExpenses*100) : 0;
       const receiptItems = rList.filter(r=>r.category===cat)
-        .map(r => ({ label: r.vendor, date: r.date, amount: r.amount }));
+        .map(r => ({ label: (r.mixed ? '🛒 ' : '') + r.vendor + (r.mixed ? ' (business items)' : ''), date: r.date, amount: r.amount }));
       const deductionItems = [];
       sList.forEach(sv => {
         (sv.deductions||[]).filter(d=>!d.skip && (d.category||'Other')===cat).forEach(d => {
@@ -2638,7 +2638,20 @@ function renderPL() {
     catRows = '<div class="card"><div class="card-title">Expenses by Category</div>' + rows + '</div>';
   }
 
-  el.innerHTML = '<div class="pl-box pl-income"><div class="pl-label">Total Income (Gross Settlements)</div><div class="pl-amount green">$' + fmt(totalIncome) + '</div><div style="font-size:12px;color:#555;margin-top:4px">' + sList.length + ' settlement' + (sList.length!==1?'s':'') + '</div></div>'
+  // Possible duplicates: mixed receipt that matches a regular receipt — held out of totals until Scott decides
+  const held = mixedHeldOut();
+  let heldCard = '';
+  if (held.length) {
+    heldCard = '<div class="card" style="border-color:#f0a500"><div class="card-title" style="color:#f0a500">⚠️ Possible Duplicate — Not Counted Yet</div>'
+      + '<p style="font-size:13px;color:#aaa;margin-bottom:10px;line-height:1.5">These mixed receipts look like the same purchase as a regular receipt (same store, same day). Only the regular one is counted. If they really are two different purchases, tap Count Both. If it is the same purchase, delete one of them.</p>'
+      + held.map(h => '<div style="border-top:1px solid #333;padding:8px 0;font-size:13px">'
+        + '<div style="color:#f0f0f0">🧾 Regular: ' + h.r.vendor + ' · ' + h.r.date + ' · $' + fmt(h.r.amount) + ' (' + h.r.category + ')</div>'
+        + '<div style="color:#f0f0f0;margin-top:2px">🛒 Mixed: ' + h.m.vendor + ' · ' + h.m.date + ' · $' + fmt(h.m.amount) + ' business (' + h.m.category + ')</div>'
+        + '<button class="bill-small-btn" style="margin-top:6px" onclick="mixedCountBoth(\'' + h.m.id + '\')">Count Both</button></div>').join('')
+      + '</div>';
+  }
+
+  el.innerHTML = heldCard + '<div class="pl-box pl-income"><div class="pl-label">Total Income (Gross Settlements)</div><div class="pl-amount green">$' + fmt(totalIncome) + '</div><div style="font-size:12px;color:#555;margin-top:4px">' + sList.length + ' settlement' + (sList.length!==1?'s':'') + '</div></div>'
     + '<div class="pl-box pl-expense"><div class="pl-label">Total Expenses</div><div class="pl-amount red">$' + fmt(totalExpenses) + '</div><div style="font-size:12px;color:#555;margin-top:4px">' + rList.length + ' receipt' + (rList.length!==1?'s':'') + ' + settlement deductions</div></div>'
     + '<div class="pl-box pl-net"><div class="pl-label">Net Profit / Loss</div><div class="pl-amount ' + (netProfit>=0?'profit':'loss') + '">$' + fmt(Math.abs(netProfit)) + ' ' + (netProfit>=0?'▲':'▼') + '</div><div style="font-size:12px;color:#555;margin-top:4px">' + (netProfit>=0?'Profit':'Loss') + '</div></div>'
     + catRows
@@ -2654,7 +2667,7 @@ function renderHome() {
   if (!token) return;
   // This year stats
   const year = now.getFullYear();
-  const yearReceipts = receipts.filter(r => new Date(r.savedAt).getFullYear() === year);
+  const yearReceipts = allExpenseReceipts().filter(r => new Date(r.savedAt).getFullYear() === year);
   const yearSettlements = settlements.filter(s => new Date(s.savedAt).getFullYear() === year);
   const receiptExpenses = yearReceipts.filter(r => r.category !== 'Fuel').reduce((s,r) => s + r.amount, 0);
   const settlementDeductions = yearSettlements.reduce((s,sv) => {
@@ -2937,7 +2950,7 @@ function updateExportCatVisibility() {
 
 function populateExportCategories() {
   const cats = new Set(['all']);
-  receipts.forEach(r => { if(r.category) cats.add(r.category); });
+  allExpenseReceipts().forEach(r => { if(r.category) cats.add(r.category); });
   const sel = document.getElementById('exportCat');
   sel.innerHTML = '';
   cats.forEach(c => {
@@ -2962,7 +2975,7 @@ function generateExport() {
   const to = document.getElementById('exportTo').value;
   const dateLabel = (from || to) ? ((from || '—') + ' to ' + (to || '—')) : 'All Time';
 
-  const rList = (type === 'settlements' || type === 'eld') ? [] : receipts.filter(r => exportDateFilter(r.date, r.savedAt, from, to));
+  const rList = (type === 'settlements' || type === 'eld') ? [] : allExpenseReceipts().filter(r => exportDateFilter(r.date, r.savedAt, from, to));
   const sList = (type === 'receipts' || type === 'eld') ? [] : settlements.filter(s => exportDateFilter(s.date, s.savedAt, from, to));
   const eList = (type === 'eld' || type === 'all') ? eldLogs.filter(e => exportDateFilter(e.date, e.savedAt, from, to)) : [];
 
@@ -3046,7 +3059,7 @@ async function exportReceiptPhotos() {
   const from = document.getElementById('exportFrom').value;
   const to = document.getElementById('exportTo').value;
 
-  let list = receipts.filter(r => exportDateFilter(r.date, r.savedAt, from, to));
+  let list = allExpenseReceipts().filter(r => exportDateFilter(r.date, r.savedAt, from, to));
   if (cat !== 'all') list = list.filter(r => r.category === cat);
   list = list.slice().sort((a, b) => parseReceiptDate(a.date, a.savedAt) - parseReceiptDate(b.date, b.savedAt));
 
@@ -3529,35 +3542,91 @@ async function saveMixedReceipt() {
     hideLoading();
     showToast('Mixed receipt saved! ✅');
     cancelMixedScan();
-    renderMixedReceipts();
+    renderMixedReceipts(); renderPL(); renderHome();
   } catch(e) {
     hideLoading();
-    showToast('Save failed. Try again.');
+    showToast('Save failed: ' + (e.message || 'error') + '. Try again.');
     console.error(e);
   }
 }
 
+let mixedLoaded = false; // safety flag - never save mixed_receipts.json if the load didn't succeed
+
 async function loadMixedReceipts() {
+  mixedLoaded = false;
   try {
     const res = await driveGet(`files?q='${folderId}' in parents and name='mixed_receipts.json' and trashed=false&fields=files(id)`);
     if (res.files && res.files.length) {
       const r = await fetch(`https://www.googleapis.com/drive/v3/files/${res.files[0].id}?alt=media`, { headers: { Authorization: 'Bearer ' + token } });
-      mixedReceipts = await r.json();
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const parsed = await r.json();
+      if (!Array.isArray(parsed)) throw new Error('mixed_receipts.json not readable');
+      mixedReceipts = parsed;
+    } else {
+      mixedReceipts = [];
     }
-  } catch(e) { mixedReceipts = []; }
+    mixedLoaded = true;
+  } catch(e) {
+    console.error('loadMixedReceipts failed', e);
+    mixedReceipts = [];
+    showToast('Could not load mixed receipts — refresh before saving new ones');
+  }
+}
+
+// ── MIXED RECEIPTS IN THE BOOKS ──
+// The business part of each mixed receipt counts as an expense, exactly once.
+// If a mixed receipt looks like the same purchase as a regular receipt (same date, same store),
+// the mixed one is HELD OUT of all totals until Scott decides (P&L shows the pair).
+function mixedVendorKey(v) { return String(v || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+function mixedSameStore(a, b) {
+  const x = mixedVendorKey(a), y = mixedVendorKey(b);
+  if (!x || !y) return false;
+  return x.includes(y) || y.includes(x) || (x.length >= 5 && y.length >= 5 && x.slice(0,5) === y.slice(0,5));
+}
+function mixedMatchingRegular(m) {
+  if (!m.date) return null;
+  const md = parseReceiptDate(m.date, m.savedAt).getTime();
+  return receipts.find(r => r.date && parseReceiptDate(r.date, r.savedAt).getTime() === md && mixedSameStore(r.vendor, m.vendor)) || null;
+}
+function mixedHeldOut() {
+  return (mixedReceipts || []).filter(m => !m.notDuplicate && mixedMatchingRegular(m)).map(m => ({ m, r: mixedMatchingRegular(m) }));
+}
+function mixedAsReceipts() {
+  return (mixedReceipts || [])
+    .filter(m => m.notDuplicate || !mixedMatchingRegular(m))
+    .map(m => ({
+      id: m.id, vendor: m.vendor, date: m.date, amount: parseFloat(m.amount) || 0, category: m.category || 'Other',
+      notes: 'Mixed receipt — business items only', gallons: '', odometer: '', mpg: '',
+      photoFileId: m.photoFileId, photoThumb: m.photoThumb, savedAt: m.savedAt, mixed: true
+    }));
+}
+// Every expense receipt for P&L, Home, Audit Report and photo PDF
+function allExpenseReceipts() { return receipts.concat(mixedAsReceipts()); }
+
+async function mixedCountBoth(id) {
+  const m = mixedReceipts.find(x => x.id === id);
+  if (!m) return;
+  if (!confirm('Count BOTH receipts? Only do this if they are two different purchases.')) return;
+  m.notDuplicate = true;
+  try { await saveMixedIndex(); showToast('Both receipts now count ✅'); }
+  catch(e) { m.notDuplicate = false; showToast('Not saved: ' + e.message); }
+  renderPL(); renderHome();
 }
 
 async function saveMixedIndex() {
+  if (!mixedLoaded) throw new Error('Mixed receipts never loaded — refresh the app and try again');
   const content = JSON.stringify(mixedReceipts);
   const blob = new Blob([content], { type: 'application/json' });
   const res = await driveGet(`files?q='${folderId}' in parents and name='mixed_receipts.json' and trashed=false&fields=files(id)`);
   if (res.files && res.files.length) {
-    await fetch(`https://www.googleapis.com/upload/drive/v3/files/${res.files[0].id}?uploadType=media`, { method: 'PATCH', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: blob });
+    const put = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${res.files[0].id}?uploadType=media`, { method: 'PATCH', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: blob });
+    if (!put.ok) throw new Error('mixed_receipts.json update failed (' + put.status + ')');
   } else {
     const form = new FormData();
     form.append('metadata', new Blob([JSON.stringify({ name: 'mixed_receipts.json', parents: [folderId] })], { type: 'application/json' }));
     form.append('file', blob);
-    await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: form });
+    const post = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', { method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: form });
+    if (!post.ok) throw new Error('mixed_receipts.json create failed (' + post.status + ')');
   }
 }
 
@@ -3610,13 +3679,14 @@ async function confirmMixedDelete() {
   const idToDelete = mixedDeleteId;
   const fileIdToDelete = mixedDeleteFileId;
   closeMixedModal();
+  if (!mixedLoaded) { showToast('Mixed receipts never loaded — refresh and try again'); return; }
   if (fileIdToDelete) {
     try { await fetch(`https://www.googleapis.com/drive/v3/files/${fileIdToDelete}`, { method: 'DELETE', headers: { Authorization: 'Bearer ' + token } }); } catch(e) {}
   }
   mixedReceipts = mixedReceipts.filter(r => r.id !== idToDelete);
-  renderMixedReceipts();
+  renderMixedReceipts(); renderPL(); renderHome();
   showToast('Mixed receipt deleted');
-  try { await saveMixedIndex(); } catch(e) { console.error(e); }
+  try { await saveMixedIndex(); } catch(e) { console.error(e); showToast('Delete NOT saved: ' + e.message); }
 }
 
 
