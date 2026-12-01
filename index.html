@@ -1682,6 +1682,36 @@ function receiptCategoryOptions(selected) {
   return cats.map(c => `<option value="${c}"${c === selected ? ' selected' : ''}>${c}</option>`).join('');
 }
 
+// ── CHANGE CATEGORY ON A SAVED RECEIPT ──
+const RECEIPT_CATS = ['Fuel','Truck Maintenance','Truck Payment','Insurance','Permits & Licensing','Tolls','Meals','Hotel/Lodging','Phone','Scales/Weigh Stations','Office/Admin','Truck Supplies','Tools & Equipment','Other'];
+function receiptCategoryPicker(id, cat, isMixed) {
+  const opts = RECEIPT_CATS.concat(RECEIPT_CATS.includes(cat) ? [] : [cat]).map(c => '<option' + (c === cat ? ' selected' : '') + '>' + c + '</option>').join('');
+  return '<div class="receipt-detail-row" onclick="event.stopPropagation()"><span class="receipt-detail-label">Change category</span>'
+    + '<select onclick="event.stopPropagation()" onchange="changeSavedReceiptCategory(\'' + id + '\', this.value, ' + (isMixed ? 'true' : 'false') + ', this)" style="background:#0d0d0d;border:1px solid #333;border-radius:6px;padding:6px;color:#f0f0f0;font-size:13px">' + opts + '</select></div>';
+}
+async function changeSavedReceiptCategory(id, newCat, isMixed, sel) {
+  const list = isMixed ? mixedReceipts : receipts;
+  const r = list.find(x => x.id === id);
+  if (!r || r.category === newCat) return;
+  const oldCat = r.category;
+  if ((!isMixed && !receiptsLoaded) || (isMixed && !mixedLoaded)) { if (sel) sel.value = oldCat; return showToast('Receipts did not load — refresh and try again'); }
+  if (!confirm('Change ' + r.vendor + ' $' + fmt(parseFloat(r.amount)||0) + ' from "' + oldCat + '" to "' + newCat + '"?')) { if (sel) sel.value = oldCat; return; }
+  r.category = newCat;
+  showLoading('Saving category...');
+  try {
+    if (isMixed) await saveMixedIndex(); else await saveIndex();
+    hideLoading();
+    showToast('Category changed to ' + newCat + ' ✅');
+  } catch(e) {
+    r.category = oldCat;
+    hideLoading();
+    showToast('NOT saved — category left as ' + oldCat + '. Try again.');
+    console.error(e);
+  }
+  if (isMixed) renderMixedReceipts(); else renderReceipts();
+  renderPL(); renderHome();
+}
+
 function updateReceiptCategory(val) {
   currentResult.category = val;
   const odom = document.getElementById('odometerInput') ? document.getElementById('odometerInput').value : currentResult.odometer;
@@ -2550,6 +2580,7 @@ function renderReceipts() {
         ${r.category === 'Fuel' && r.odometer ? `<div class="receipt-detail-row"><span class="receipt-detail-label">Odometer</span><span class="receipt-detail-value">${r.odometer}</span></div>` : ''}
         ${r.category === 'Fuel' && r.mpg ? `<div class="receipt-detail-row"><span class="receipt-detail-label">MPG This Tank</span><span class="receipt-detail-value" style="color:#2ed573">${r.mpg}</span></div>` : ''}
         <div class="receipt-detail-row"><span class="receipt-detail-label">Notes</span><span class="receipt-detail-value">${r.notes}</span></div>
+        ${receiptCategoryPicker(r.id, r.category, false)}
         ${maintReceiptLine(r.id)}
         <button class="btn-delete" onclick="event.stopPropagation();delReceipt('${r.id}','${r.photoFileId||''}')">🗑️ Delete</button>
       </div>
@@ -3756,6 +3787,7 @@ function renderMixedReceipts() {
         ${r.photoThumb ? `<img src="${r.photoThumb}" style="width:100%;border-radius:8px;margin-bottom:12px;cursor:pointer" onclick="event.stopPropagation();openFullscreen('${r.photoThumb}')">` : ''}
         <div class="receipt-detail-row"><span class="receipt-detail-label">Business Total</span><span class="receipt-detail-value" style="color:#2ed573">$${fmt(parseFloat(r.amount))}</span></div>
         <div class="receipt-detail-row"><span class="receipt-detail-label">Category</span><span class="receipt-detail-value">${r.category}</span></div>
+        ${receiptCategoryPicker(r.id, r.category, true)}
         ${maintReceiptLine(r.id)}
         <div style="margin-top:10px"><div style="color:#888;font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;margin-bottom:6px">Line Items</div>
         ${(r.items||[]).map(item => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #222"><span style="font-size:13px;color:${item.type==='business'?'#f0f0f0':'#555'}">${item.name} <span style="font-size:11px;color:${item.type==='business'?'#2ed573':'#555'}">${item.type==='business'?'✅':'👤'}</span></span><span style="font-size:13px;color:${item.type==='business'?'#f0f0f0':'#555'}">$${fmt(parseFloat(item.amount))}</span></div>`).join('')}
