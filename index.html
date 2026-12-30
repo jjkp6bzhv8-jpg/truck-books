@@ -1606,6 +1606,87 @@ function handlePhoto(input) {
   input.value = '';
 }
 
+// ── NO GUESSING ──
+// If a number, date or picture can't be read, the app stops and asks.
+const TB_RULES = ' NEVER GUESS. If a value is not clearly legible, return it as an empty string and name it in an "unclear" list, for example "unclear":["date","amount"]. Never work out or assume a digit, a date or a year: if the year is not printed, the date is empty. If the picture is too blurry, dark or cut off to read reliably, add "readable":false.';
+function tbNum(v) {
+  const t = String(v == null ? '' : v).replace(/[$,\s]/g, '');
+  return /^-?(\d+(\.\d+)?|\.\d+)$/.test(t) ? parseFloat(t) : NaN;
+}
+function tbDate(v, daysAhead) {
+  const m = String(v || '').trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/);
+  if (!m) return '';
+  const y = m[3].length === 2 ? 2000 + +m[3] : +m[3], mo = +m[1], d = +m[2], x = new Date(y, mo - 1, d);
+  if (x.getMonth() !== mo - 1 || x.getDate() !== d || y < 2020) return '';
+  if (x.getTime() > Date.now() + (daysAhead || 1) * 86400000) return '';
+  return String(mo).padStart(2, '0') + '/' + String(d).padStart(2, '0') + '/' + y;
+}
+function tbYearOk(date) {
+  const y = +date.slice(-4);
+  return y === new Date().getFullYear() || confirm('This is dated ' + date + '. That is not this year. Is ' + y + ' really what it says?');
+}
+function tbInput(label, value, oninput, bad, hint) {
+  return '<div class="result-row" style="flex-direction:column;align-items:flex-start;gap:6px"><span class="result-label">' + label + '</span>'
+    + '<input type="text" value="' + maintEsc(value) + '" placeholder="' + (hint || '') + '" ' + oninput + ' style="font-size:16px;padding:8px 10px;border-radius:8px;width:100%;background:#0d0d0d;color:#f0f0f0;border:' + (bad ? '2px solid #e94560' : '1px solid #333') + '">'
+    + (bad ? '<span style="color:#e94560;font-size:13px">I could not read this. Type it from the paper.</span>' : '') + '</div>';
+}
+function tbReceiptGate() {
+  const r = currentResult, date = tbDate(r.date), amount = tbNum(r.amount);
+  const missing = [];
+  if (!String(r.vendor || '').trim()) missing.push('the vendor');
+  if (!date) missing.push('a real date (MM/DD/YYYY, not in the future)');
+  if (!(amount > 0)) missing.push('the amount');
+  if (missing.length) { alert('Not saved. I need ' + missing.join(', ') + '.'); return false; }
+  if (r._yearOk !== date) { if (!tbYearOk(date)) return false; r._yearOk = date; }
+  r.date = date; r.amount = String(amount);
+  return true;
+}
+function tbSettlementRows() {
+  const r = settlementCurrentResult, gross = tbNum(r.gross), total = tbNum(r.totalDeductions), net = gross - total;
+  const typeLabel = settlementType === 'catchup' ? ' (YTD Catch-up)' : '';
+  const set = k => 'onchange="settlementCurrentResult.' + k + '=this.value;tbSettlementRows()"';
+  const money = n => isNaN(n) ? '—' : '$' + fmt(n);
+  const counted = settlementLines({ ...r, deductions: (r.deductions || []).filter(d => !isNaN(tbNum(d.amount))), settlementType }, false);
+  const asks = (r.deductions || []).map((d, i) => d._ask ? tbInput('Line: ' + maintEsc(d.label), d.amount, 'onchange="tbSetLine(' + i + ', this.value)"', isNaN(tbNum(d.amount)), 'amount') : '').join('');
+  const off = tbLinesOff();
+  document.getElementById('settlementAiRows').innerHTML =
+    tbInput('Period' + typeLabel, r.date, set('date'), !tbDate(r.date, 14), 'MM/DD/YYYY')
+    + tbInput('Gross Pay', r.gross, set('gross'), isNaN(tbNum(r.gross)), 'amount')
+    + tbInput('Total Deductions', r.totalDeductions, set('totalDeductions'), isNaN(tbNum(r.totalDeductions)), 'amount')
+    + asks
+    + counted.map(d => '<div class="result-row"><span class="result-label">' + d.label + ' <span style="color:#555;font-size:11px">[' + d.category + ']</span></span><span class="result-value" style="color:' + (d.amount < 0 ? '#2ed573' : '#e94560') + '">' + (d.amount < 0 ? '+' : '-') + '$' + fmt(Math.abs(parseFloat(d.amount || 0))) + '</span></div>').join('')
+    + (off ? '<div style="color:#f0a500;font-size:13px;padding:8px 0">⚠️ The lines add up to $' + fmt(off.sum) + ' but the total says $' + fmt(off.total) + '. Check the sheet before you save.</div>' : '')
+    + '<div class="result-row" style="border-top:1px solid #333;margin-top:4px;padding-top:8px"><span class="result-label" style="color:#f0f0f0;font-weight:700">Net After Deductions</span><span class="result-value" style="color:#2ed573;font-size:16px">' + money(net) + '</span></div>';
+}
+function tbSetLine(i, v) {
+  const d = settlementCurrentResult.deductions[i], n = tbNum(v);
+  d.amount = v.replace(/[$,\s]/g, '');
+  if (settlementType === 'catchup') d.skip = n < 0;
+  tbSettlementRows();
+}
+function tbLinesOff() {
+  const r = settlementCurrentResult, total = tbNum(r.totalDeductions), lines = r.deductions || [];
+  if (settlementType === 'catchup' || isNaN(total) || !lines.length || lines.some(d => isNaN(tbNum(d.amount)))) return null;
+  const sum = lines.reduce((a, d) => a + tbNum(d.amount), 0);
+  return Math.abs(sum - total) > 0.01 ? { sum, total } : null;
+}
+function tbSettlementGate() {
+  const r = settlementCurrentResult, date = tbDate(r.date, 14), missing = [];
+  if (!date) missing.push('a real date (MM/DD/YYYY)');
+  if (isNaN(tbNum(r.gross))) missing.push('gross pay');
+  if (isNaN(tbNum(r.totalDeductions))) missing.push('total deductions');
+  const lines = (r.deductions || []).filter(d => isNaN(tbNum(d.amount))).length;
+  if (lines) missing.push(lines + ' line amount(s)');
+  if (missing.length) { alert('Not saved. I need ' + missing.join(', ') + '.'); return false; }
+  if (!tbYearOk(date)) return false;
+  const off = tbLinesOff();
+  if (off && !confirm('The lines add up to $' + fmt(off.sum) + ' but the total says $' + fmt(off.total) + '. Save it anyway?')) return false;
+  r.date = date; r.gross = String(tbNum(r.gross)); r.totalDeductions = String(tbNum(r.totalDeductions));
+  r.deductions = (r.deductions || []).map(d => { const c = { ...d, amount: String(tbNum(d.amount)) }; delete c._ask; return c; });
+  return true;
+}
+const TB_BLURRY = 'The picture is too blurry to read. Tap Cancel and take it again.';
+
 // ── AI SCAN RECEIPT ──
 async function scanWithAI(file) {
   const key = localStorage.getItem('tb_key');
@@ -1619,7 +1700,7 @@ async function scanWithAI(file) {
       headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
       body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 800, messages: [{ role: 'user', content: [
         { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64.split(',')[1] }},
-        { type: 'text', text: 'Read this receipt. Respond ONLY with JSON: {"vendor":"name","date":"MM/DD/YYYY","amount":"45.23","category":"Fuel or Truck Maintenance or Truck Payment or Insurance or Permits & Licensing or Tolls or Meals or Hotel/Lodging or Office/Admin or Phone or Scales/Weigh Stations or Truck Supplies or Tools & Equipment or Other","gallons":"","odometer":"","shop_invoice":false,"mileage":"","work_done":""}. For gallons and odometer: only fill in if this is a Fuel receipt AND the value is clearly printed on the receipt. Otherwise leave as empty string. Use category Truck Maintenance for truck oil, filters, fluids, parts, and repair shop invoices. shop_invoice: true ONLY if this is a repair shop or dealer service invoice (labor/service done on the truck), false for parts stores, truck stops and retail. mileage: the vehicle mileage/odometer printed on a shop invoice, else empty string. work_done: for Truck Maintenance only, a short plain description of the service or parts (e.g. "Oil change, 2 fuel filters"), else empty string. Also add "maint_items": a list of which of these were done or bought, using only these ids: oil (engine oil and/or oil filter), fuel (diesel fuel filters), cabin (cabin air filter), trans (transmission fluid/filter), rear (rear axle/differential fluid), front (front axle/differential fluid), tcase (transfer case fluid), coolant. Empty list if none. Fuel additives and DEF are NOT items.' }
+        { type: 'text', text: 'Read this receipt. Respond ONLY with JSON: {"vendor":"name","date":"MM/DD/YYYY","amount":"45.23","category":"Fuel or Truck Maintenance or Truck Payment or Insurance or Permits & Licensing or Tolls or Meals or Hotel/Lodging or Office/Admin or Phone or Scales/Weigh Stations or Truck Supplies or Tools & Equipment or Other","gallons":"","odometer":"","shop_invoice":false,"mileage":"","work_done":""}. For gallons and odometer: only fill in if this is a Fuel receipt AND the value is clearly printed on the receipt. Otherwise leave as empty string. Use category Truck Maintenance for truck oil, filters, fluids, parts, and repair shop invoices. shop_invoice: true ONLY if this is a repair shop or dealer service invoice (labor/service done on the truck), false for parts stores, truck stops and retail. mileage: the vehicle mileage/odometer printed on a shop invoice, else empty string. work_done: for Truck Maintenance only, a short plain description of the service or parts (e.g. "Oil change, 2 fuel filters"), else empty string. Also add "maint_items": a list of which of these were done or bought, using only these ids: oil (engine oil and/or oil filter), fuel (diesel fuel filters), cabin (cabin air filter), trans (transmission fluid/filter), rear (rear axle/differential fluid), front (front axle/differential fluid), tcase (transfer case fluid), coolant. Empty list if none. Fuel additives and DEF are NOT items.' + TB_RULES }
       ]}]})
     });
     const d = await r.json();
@@ -1631,6 +1712,12 @@ async function scanWithAI(file) {
     } catch(parseErr) {
       throw new Error('AI response was cut off or not valid JSON. Try scanning again.');
     }
+    if (currentResult.readable === false) { currentResult = null; throw new Error(TB_BLURRY); }
+    const unclear = Array.isArray(currentResult.unclear) ? currentResult.unclear : [];
+    ['vendor','date','amount','gallons','odometer'].forEach(k => { if (unclear.includes(k)) currentResult[k] = ''; });
+    currentResult.date = tbDate(currentResult.date);
+    currentResult.amount = tbNum(currentResult.amount) > 0 ? String(tbNum(currentResult.amount)) : '';
+    currentResult.vendor = String(currentResult.vendor || '');
     currentResult.notes = '';
     currentResult.gallons = currentResult.gallons || '';
     currentResult.odometer = currentResult.odometer || '';
@@ -1649,9 +1736,9 @@ async function scanWithAI(file) {
 
     const isFuel = currentResult.category === 'Fuel';
     document.getElementById('aiResultRows').innerHTML = `
-      <div class="result-row"><span class="result-label">Vendor</span><span class="result-value">${currentResult.vendor}</span></div>
-      <div class="result-row"><span class="result-label">Date</span><span class="result-value">${currentResult.date}</span></div>
-      <div class="result-row"><span class="result-label">Amount</span><span class="result-value">$${fmt(parseFloat(currentResult.amount))}</span></div>
+      ${tbInput('Vendor', currentResult.vendor, 'oninput="currentResult.vendor=this.value"', !currentResult.vendor, 'store name')}
+      ${tbInput('Date', currentResult.date, 'oninput="currentResult.date=this.value"', !currentResult.date, 'MM/DD/YYYY')}
+      ${tbInput('Amount', currentResult.amount, 'oninput="currentResult.amount=this.value"', !currentResult.amount, '0.00')}
       <div class="result-row" style="flex-direction:column;align-items:flex-start;gap:6px">
         <span class="result-label">Category</span>
         <select id="resultCategory" style="font-size:14px;padding:8px 10px;border-radius:8px;border:1px solid #333;background:#1a1a1a;color:#f0f0f0;width:100%;box-sizing:border-box" onchange="updateReceiptCategory(this.value)">
@@ -2422,7 +2509,7 @@ async function processAllSettlementPages() {
     ? 'MODE: CATCH-UP YTD. You MUST use the YTD row numbers only. Find the Paycheck Summary table. Use the YTD row: gross = YTD Gross Earnings, totalDeductions = YTD Other Deductions. Do NOT use Current row numbers.'
     : 'MODE: WEEKLY. Use this settlement week only, never year-to-date. If the sheet HAS a Paycheck Summary table, use its Current row: gross = Current Gross Earnings, totalDeductions = Current Other Deductions. If the sheet has NO Paycheck Summary table (Swift detailed settlements), use gross = Total Revenue and totalDeductions = Total Charges, and take the date from Settlement Date.';
 
-  content_parts.push({ type: 'text', text: `This is a truck driver settlement sheet (${settlementPages.length} page(s)). ${modeInstruction} Also list each individual deduction line item for category breakdown. Respond with RAW JSON ONLY - no explanation, no markdown fences, nothing before or after the JSON: {"date":"MM/DD/YYYY","gross":"27179.26","totalDeductions":"12270.76","deductions":[{"label":"Bobtail Insurance","amount":"121.80","category":"Insurance","skip":false},{"label":"IC - Required Escrow","amount":"-1687.68","category":"Escrow/Advance","skip":true}]}. CRITICAL RULES: 1) date = check date or pay end date. 2) gross and totalDeductions MUST come from the totals named in the mode instruction above. 3) For each deduction line: if amount is negative set skip:true. For weekly mode also set skip:true for fuel items. 4) Categories — pick the MOST SPECIFIC one that fits, only use "Other" if truly nothing else fits: Insurance, Cargo/Occupational Insurance, Fuel, Truck Payment, Trailer Payment/Rental, Truck Maintenance, Permits & Licensing, Phone, Scales/Weigh Stations, Office/Admin, Tolls, Dispatch/Load Board Fee, ELD/Tablet Fee, Escrow/Advance, Taxes/IFTA, Other.` });
+  content_parts.push({ type: 'text', text: `This is a truck driver settlement sheet (${settlementPages.length} page(s)). ${modeInstruction} Also list each individual deduction line item for category breakdown. Respond with RAW JSON ONLY - no explanation, no markdown fences, nothing before or after the JSON: {"date":"MM/DD/YYYY","gross":"27179.26","totalDeductions":"12270.76","deductions":[{"label":"Bobtail Insurance","amount":"121.80","category":"Insurance","skip":false},{"label":"IC - Required Escrow","amount":"-1687.68","category":"Escrow/Advance","skip":true}]}. CRITICAL RULES: 1) date = check date or pay end date. 2) gross and totalDeductions MUST come from the totals named in the mode instruction above. 3) For each deduction line: if amount is negative set skip:true. For weekly mode also set skip:true for fuel items. 4) Categories — pick the MOST SPECIFIC one that fits, only use "Other" if truly nothing else fits: Insurance, Cargo/Occupational Insurance, Fuel, Truck Payment, Trailer Payment/Rental, Truck Maintenance, Permits & Licensing, Phone, Scales/Weigh Stations, Office/Admin, Tolls, Dispatch/Load Board Fee, ELD/Tablet Fee, Escrow/Advance, Taxes/IFTA, Other.${TB_RULES} For a deduction line whose amount is not clearly legible, keep the line and set its amount to an empty string.` });
 
   try {
     const r = await fetch('https://api.anthropic.com/v1/messages', {
@@ -2439,16 +2526,13 @@ async function processAllSettlementPages() {
     } catch(parseErr) {
       throw new Error('AI response was cut off or not valid JSON. This usually happens with settlements that have a lot of deduction lines.');
     }
-    const counted = settlementLines({ ...settlementCurrentResult, settlementType }, false);
-    const totalDeductions = parseFloat(settlementCurrentResult.totalDeductions || 0);
-    const net = parseFloat(settlementCurrentResult.gross) - totalDeductions;
-    const typeLabel = settlementType === 'catchup' ? ' (YTD Catch-up)' : '';
-    document.getElementById('settlementAiRows').innerHTML = `
-      <div class="result-row"><span class="result-label">Period</span><span class="result-value">${settlementCurrentResult.date}${typeLabel}</span></div>
-      <div class="result-row"><span class="result-label">Gross Pay</span><span class="result-value" style="color:#2ed573">$${fmt(parseFloat(settlementCurrentResult.gross))}</span></div>
-      <div class="result-row"><span class="result-label">Total Deductions</span><span class="result-value" style="color:#e94560">-$${fmt(totalDeductions)}</span></div>
-      ${counted.map(d=>`<div class="result-row"><span class="result-label">${d.label} <span style="color:#555;font-size:11px">[${d.category}]</span></span><span class="result-value" style="color:${d.amount < 0 ? '#2ed573' : '#e94560'}">${d.amount < 0 ? '+' : '-'}$${fmt(Math.abs(parseFloat(d.amount||0)))}</span></div>`).join('')}
-      <div class="result-row" style="border-top:1px solid #333;margin-top:4px;padding-top:8px"><span class="result-label" style="color:#f0f0f0;font-weight:700">Net After Deductions</span><span class="result-value" style="color:#2ed573;font-size:16px">$${fmt(net)}</span></div>`;
+    const got = settlementCurrentResult;
+    if (got.readable === false) { settlementCurrentResult = null; throw new Error('The picture is too blurry to read. Cancel and take it again.'); }
+    const unclear = Array.isArray(got.unclear) ? got.unclear : [];
+    ['date','gross','totalDeductions'].forEach(k => { if (unclear.includes(k)) got[k] = ''; });
+    got.date = tbDate(got.date, 14);
+    got.deductions = (got.deductions || []).map(d => isNaN(tbNum(d.amount)) ? { ...d, amount: '', _ask: true } : { ...d, amount: String(tbNum(d.amount)) });
+    tbSettlementRows();
     document.getElementById('settlementAiResult').style.display = 'block';
     document.getElementById('settlementSaveBtn').style.display = 'block';
   } catch(e) {
@@ -2485,6 +2569,7 @@ function retakeSettlementPhoto() {
 async function saveSettlement() {
   if (!settlementCurrentResult || !settlementPages.length) return;
   if (!token) { showToast('Sign in to Google Drive first'); return; }
+  if (!tbSettlementGate()) return;
   const btn = document.getElementById('settlementSaveBtn');
   btn.textContent = 'Saving...'; btn.disabled = true;
   showLoading('Uploading settlement to Google Drive...');
@@ -2630,6 +2715,8 @@ async function saveReceipt() {
   if (!currentResult || !currentPhoto) return;
   if (!token) { showToast('Sign in to Google Drive first'); return; }
 
+  if (!tbReceiptGate()) return;
+
   // ── DUPLICATE CHECK ──
   const dup = receipts.find(r =>
     r.vendor.toLowerCase() === (currentResult.vendor||'').toLowerCase() &&
@@ -2651,6 +2738,7 @@ function confirmSaveAnyway() { closeDuplicateModal(); doSaveReceipt(); }
 
 async function doSaveReceipt() {
   if (!currentResult || !currentPhoto) return;
+  if (!tbReceiptGate()) return;
   if (!token) { showToast('Sign in to Google Drive first'); return; }
   document.getElementById('receiptSaveErrorBox').style.display = 'none';
   const btn = document.getElementById('saveBtn');
@@ -3760,7 +3848,7 @@ async function scanMixedWithAI(file) {
         max_tokens: 2000,
         messages: [{ role: 'user', content: [
           { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: base64 } },
-          { type: 'text', text: 'Read this mixed receipt (like Walmart or Costco). Extract: vendor name, date (MM/DD/YYYY), and every line item. For each line item determine if it is a business expense or personal. Respond ONLY with JSON: {"vendor":"name","date":"MM/DD/YYYY","category":"Fuel or Truck Maintenance or Truck Supplies or Tools & Equipment or Meals or Office/Admin or Phone or Other","items":[{"name":"item name","amount":"9.99","type":"business or personal"}]}. Be accurate — truck supplies, office supplies, phone accessories, food for the truck = business. Personal clothing, household items, entertainment = personal.' }
+          { type: 'text', text: 'Read this mixed receipt (like Walmart or Costco). Extract: vendor name, date (MM/DD/YYYY), and every line item. For each line item determine if it is a business expense or personal. Respond ONLY with JSON: {"vendor":"name","date":"MM/DD/YYYY","category":"Fuel or Truck Maintenance or Truck Supplies or Tools & Equipment or Meals or Office/Admin or Phone or Other","items":[{"name":"item name","amount":"9.99","type":"business or personal"}]}. Be accurate — truck supplies, office supplies, phone accessories, food for the truck = business. Personal clothing, household items, entertainment = personal.' + TB_RULES + ' For an item whose price is not clearly legible, keep the item and set its amount to an empty string.' }
         ]}]
       })
     });
@@ -3771,7 +3859,11 @@ async function scanMixedWithAI(file) {
     if (!text) throw new Error("Empty response");
     const clean = text.replace(/```json|```/g, "").trim();
     const result = JSON.parse(clean);
-    mixedLineItemsData = result.items.map((item, i) => ({ ...item, id: i, amount: parseFloat(item.amount) || 0 }));
+    if (result.readable === false) throw new Error('Too blurry to read. Take it again.');
+    const unclear = Array.isArray(result.unclear) ? result.unclear : [];
+    if (unclear.includes('vendor')) result.vendor = '';
+    result.date = unclear.includes('date') ? '' : tbDate(result.date);
+    mixedLineItemsData = result.items.map((item, i) => { const n = tbNum(item.amount); return { ...item, id: i, amount: isNaN(n) ? 0 : n, ask: isNaN(n) }; });
 
     document.getElementById('mixedVendor').value = result.vendor || '';
     document.getElementById('mixedDate').value = result.date ? (() => { const p = result.date.split('/'); return p.length===3 ? p[2]+'-'+p[0].padStart(2,'0')+'-'+p[1].padStart(2,'0') : ''; })() : '';
@@ -3780,6 +3872,14 @@ async function scanMixedWithAI(file) {
     for (let i = 0; i < catSel.options.length; i++) { if (catSel.options[i].value === result.category || catSel.options[i].text === result.category) { catSel.selectedIndex = i; break; } }
 
     renderMixedLineItems();
+    const ask = [];
+    if (!result.vendor) ask.push('vendor');
+    if (!result.date) ask.push('date');
+    if (mixedLineItemsData.some(i => i.ask)) ask.push('a price');
+    let note = document.getElementById('mixedAsk');
+    if (!note) { note = document.createElement('div'); note.id = 'mixedAsk'; note.style.cssText = 'color:#e94560;font-size:13px;margin-bottom:8px;font-weight:700'; document.getElementById('mixedLineItems').before(note); }
+    note.textContent = ask.length ? '⚠️ I could not read: ' + ask.join(', ') + '. Type it from the paper.' : '';
+    ['mixedVendor','mixedDate'].forEach(id => { const el = document.getElementById(id); el.style.outline = el.value ? '' : '2px solid #e94560'; el.oninput = () => { el.style.outline = el.value ? '' : '2px solid #e94560'; }; });
     document.getElementById('mixedSpinner').style.display = 'none';
     document.getElementById('mixedAiResult').style.display = 'block';
     document.getElementById('mixedSaveBtn').style.display = 'block';
@@ -3801,7 +3901,7 @@ function renderMixedLineItems() {
         <div style="font-size:14px;color:#f0f0f0">${item.name}</div>
         <div style="font-size:11px;margin-top:2px;color:${isBiz ? '#2ed573' : '#888'}">${isBiz ? '✅ Business' : '👤 Personal'}</div>
       </div>
-      <div style="font-size:15px;font-weight:700;color:${isBiz ? '#2ed573' : '#888'}">$${fmt(item.amount)}</div>
+      ${item.ask ? `<input type="text" inputmode="decimal" value="${maintEsc(item.typed || '')}" placeholder="price?" onclick="event.stopPropagation()" oninput="tbMixedPrice(${item.id}, this.value)" style="width:90px;font-size:16px;padding:6px;border-radius:6px;background:#0d0d0d;color:#f0f0f0;border:2px solid #e94560">` : `<div style="font-size:15px;font-weight:700;color:${isBiz ? '#2ed573' : '#888'}">$${fmt(item.amount)}</div>`}
     </div>`;
   });
   document.getElementById('mixedLineItems').innerHTML = html;
@@ -3809,6 +3909,13 @@ function renderMixedLineItems() {
   document.getElementById('mixedPersonalTotal').textContent = '$' + fmt(persTotal);
 }
 
+function tbMixedPrice(id, v) {
+  const item = mixedLineItemsData.find(i => i.id === id), n = tbNum(v);
+  item.typed = v; item.amount = isNaN(n) ? 0 : n;
+  const total = t => '$' + fmt(mixedLineItemsData.filter(i => (i.type === 'business') === t).reduce((a, i) => a + i.amount, 0));
+  document.getElementById('mixedBusinessTotal').textContent = total(true);
+  document.getElementById('mixedPersonalTotal').textContent = total(false);
+}
 function toggleMixedItem(id) {
   const item = mixedLineItemsData.find(i => i.id === id);
   if (!item) return;
@@ -3832,13 +3939,20 @@ function cancelMixedScan() {
 
 async function saveMixedReceipt() {
   if (!mixedCurrentPhotoBlob) return showToast('Take a photo first');
-  const vendor = document.getElementById('mixedVendor').value || 'Unknown';
+  const vendor = document.getElementById('mixedVendor').value.trim();
   const dateRaw = document.getElementById('mixedDate').value;
   const date = dateRaw ? (() => { const p = dateRaw.split('-'); return p[1]+'/'+p[2]+'/'+p[0]; })() : '';
   const category = document.getElementById('mixedCategory').value;
   const bizItems = mixedLineItemsData.filter(i => i.type === 'business');
   const bizTotal = bizItems.reduce((s, i) => s + i.amount, 0);
+  const missing = [];
+  if (!vendor) missing.push('the vendor');
+  if (!date) missing.push('the date');
+  if (bizItems.some(i => i.ask && !(tbNum(i.typed) >= -100000))) missing.push('a business item price');
+  if (missing.length) return alert('Not saved. I need ' + missing.join(', ') + '.');
+  if (!tbDate(date)) return alert('Not saved. ' + date + ' is not a real date, or it is in the future.');
   if (bizTotal <= 0) return showToast('No business items selected');
+  if (!tbYearOk(date)) return;
 
   showLoading('Saving to Google Drive...');
   try {
@@ -3864,7 +3978,7 @@ async function saveMixedReceipt() {
     try { await fetch(`https://www.googleapis.com/drive/v3/files/${up.id}/permissions`, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ role: 'reader', type: 'anyone' }) }); } catch(e) {}
 
     const id = 'mx_' + Date.now();
-    mixedReceipts.unshift({ id, vendor, date, amount: parseFloat(bizTotal.toFixed(2)), category, items: mixedLineItemsData, photoFileId: up.id, photoThumb: compressed, savedAt: new Date().toISOString() });
+    mixedReceipts.unshift({ id, vendor, date, amount: parseFloat(bizTotal.toFixed(2)), category, items: mixedLineItemsData.map(({ ask, typed, ...i }) => i), photoFileId: up.id, photoThumb: compressed, savedAt: new Date().toISOString() });
     await saveMixedIndex();
     hideLoading();
     showToast('Mixed receipt saved! ✅');
