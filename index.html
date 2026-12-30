@@ -663,6 +663,7 @@
         <div style="margin-bottom:12px">
           <input type="text" id="receiptSearchInput" placeholder="🔍 Search receipts (vendor, category, notes)..." oninput="renderReceipts()" style="width:100%;background:#0d0d0d;border:1px solid #333;border-radius:8px;padding:11px 12px;color:#f0f0f0;font-size:15px">
         </div>
+        <div id="swiftBar"></div>
         <div id="receiptsList"></div>
       </div>
 
@@ -826,6 +827,12 @@
       </div>
       <div class="disclaimer">
         <p>⚠️ Weekly settlements: fuel deductions skipped since you log those separately. Catch-up (YTD) settlements: all deductions counted except negative credits.</p>
+      </div>
+      <div class="card">
+        <div class="card-title">⛽ Swift Fuel Report</div>
+        <p style="color:#888;font-size:13px;margin-bottom:12px">Load Swift's fuel page (PDF). One receipt per stop goes in the Receipts tab. It adds $0 to your expenses.</p>
+        <button class="btn btn-dark" onclick="document.getElementById('swiftFuelInput').click()" style="margin-bottom:0">📄 Load Fuel Report</button>
+        <input type="file" id="swiftFuelInput" accept="application/pdf" onchange="handleSwiftFuelPdf(this)" style="display:none">
       </div>
       <div id="settlementsList"></div>
     </div>
@@ -2152,6 +2159,161 @@ function setSettlementType(type) {
 }
 
 
+// ── SWIFT FUEL REPORT ──
+// One receipt per stop, cut from Swift's own fuel page. Proof only: the settlement carries the dollars.
+// It never guesses: if any row can't be read in full, nothing is saved.
+let swiftOnly = false;
+async function loadPdfJs() {
+  if (window.pdfjsLib) return;
+  await new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+    script.onload = resolve;
+    script.onerror = reject;
+    document.head.appendChild(script);
+  });
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+}
+// items: [{x, y, str}] from one page. Finds the columns by their headings, then reads each dated row.
+function swiftFuelRowsFromText(items, cols) {
+  const find = s => items.find(i => i.str.trim() === s);
+  const head = { date: find('Date'), gallons: find('Gallons'), price: find('Price'), amount: find('Amount'), invoice: find('Invoice'), card: find('Card #'), loc: find('Location') };
+  if (head.date && head.gallons && head.price && head.amount && head.invoice) Object.assign(cols, { head });
+  const c = cols.head;
+  const dated = items.filter(i => /^\d\d\/\d\d\/\d{4}$/.test(i.str.trim()));
+  if (!dated.length) return [];
+  if (!c) throw new Error('The column headings were not found');
+  return dated.map(d => {
+    const at = col => { const hit = items.find(i => Math.abs(i.y - d.y) < 3 && Math.abs(i.x - col.x) < 8 && i.str.trim()); return hit ? hit.str.trim() : ''; };
+    const date = d.str.trim(), g = at(c.gallons), p = at(c.price), a = at(c.amount), invoice = at(c.invoice);
+    const num = v => /^\$?[\d,]+(\.\d+)?$/.test(v) ? parseFloat(v.replace(/[$,]/g, '')) : NaN;
+    const gallons = num(g), price = num(p), amount = num(a);
+    if (!(gallons > 0) || !(price > 0) || !(amount > 0) || !invoice) throw new Error('Could not read all of the ' + date + ' stop');
+    if (Math.abs(gallons * price - amount) > 1) throw new Error('The ' + date + ' stop does not add up (' + g + ' x ' + p + ' is not ' + a + ')');
+    const near = dated.filter(o => o !== d).map(o => Math.abs(o.y - d.y));
+    const half = Math.min(23, near.length ? Math.min(...near) / 2 : 23);
+    const station = c.loc ? items.filter(i => Math.abs(i.x - c.loc.x) < 8 && Math.abs(i.y - d.y) < half && i.str.trim())
+      .sort((m, n) => n.y - m.y).map(i => i.str.trim()).join(' ') : '';
+    return { date, gallons: g, price: p.replace('$', ''), amount, invoice, station, y: d.y, half, cols: c };
+  });
+}
+async function handleSwiftFuelPdf(input) {
+  const file = input.files[0];
+  if (!file) return;
+  input.value = '';
+  if (!token) return showToast('Sign in to Google Drive first');
+  if (!receiptsLoaded) return showToast('Receipts did not load — refresh and try again');
+  showLoading('Reading fuel report...');
+  try {
+    await loadPdfJs();
+    const pdf = await window.pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+    const key = s => [s.date, s.invoice, Math.round(s.amount * 100)].join('|');
+    const have = new Set(receipts.filter(r => r.swiftFuel).map(key));
+    const cols = {}, stops = [];
+    let header = null;
+    for (let n = 1; n <= pdf.numPages; n++) {
+      updateLoading(`Reading page ${n} of ${pdf.numPages}...`);
+      const page = await pdf.getPage(n);
+      const items = (await page.getTextContent()).items.map(i => ({ x: i.transform[4], y: i.transform[5], str: i.str }));
+      const rows = swiftFuelRowsFromText(items, cols);
+      if (!rows.length) continue;
+      const scale = 1.6, viewport = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      canvas.width = viewport.width; canvas.height = viewport.height;
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+      // Date through invoice only. The card number is left out (Swift's page cuts the station column off; it is read as text).
+      const cut = (top, bottom) => {
+        const c = rows[0].cols, pageH = viewport.height / scale;
+        const x0 = c.date.x - 4, x1 = c.card ? c.card.x - 4 : c.invoice.x + 55;
+        const out = document.createElement('canvas');
+        out.width = Math.round((x1 - x0) * scale); out.height = Math.round((top - bottom) * scale);
+        const ctx = out.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, out.width, out.height);
+        ctx.drawImage(canvas, x0 * scale, (pageH - top) * scale, out.width, out.height, 0, 0, out.width, out.height);
+        return out;
+      };
+      const headY = rows[0].cols.head || rows[0].cols.date;
+      if (!header && items.some(i => i.str.trim() === 'Gallons')) header = cut(headY.y + 16, headY.y - 14);
+      for (const s of rows) {
+        const row = cut(s.y + s.half, s.y - s.half);
+        const out = document.createElement('canvas');
+        out.width = row.width; out.height = row.height + (header ? header.height : 0);
+        const ctx = out.getContext('2d');
+        if (header) ctx.drawImage(header, 0, 0);
+        ctx.drawImage(row, 0, header ? header.height : 0);
+        s.thumb = out.toDataURL('image/jpeg', 0.65);
+        stops.push(s);
+      }
+    }
+    hideLoading();
+    if (!stops.length) throw new Error('No fuel stops were found in this PDF');
+    const fresh = stops.filter(s => !have.has(key(s)));
+    if (!fresh.length) return showToast('All ' + stops.length + ' stops are already in your receipts');
+    const total = fresh.reduce((a, s) => a + s.amount, 0);
+    if (!confirm(fresh.length + ' new stops, $' + fmt(total) + '.\n' + (stops.length - fresh.length) + ' already loaded.\n\nSave them? This adds $0 to your expenses.')) return;
+    showLoading('Saving...');
+    const stamp = Date.now();
+    const added = fresh.map((s, i) => ({
+      id: 'sf' + stamp + '_' + i, swiftFuel: true, vendor: s.station.replace(/^[A-Z]{2}\d+\s+/, '') || 'Swift fuel stop', station: s.station,
+      date: s.date, amount: s.amount, category: 'Fuel', notes: 'Swift fuel report', gallons: s.gallons, price: s.price, invoice: s.invoice,
+      photoFileId: '', photoThumb: s.thumb, savedAt: new Date().toISOString()
+    }));
+    const before = receipts;
+    receipts = receipts.concat(added).sort((a, b) => parseReceiptDate(b.date, b.savedAt) - parseReceiptDate(a.date, a.savedAt));
+    try { await saveIndex(); } catch (e) { receipts = before; throw e; }
+    hideLoading();
+    renderReceipts(); renderPL(); renderHome();
+    showToast(added.length + ' fuel stops saved ✅');
+  } catch (e) {
+    hideLoading();
+    alert('Nothing was saved.\n\n' + e.message);
+    console.error(e);
+  }
+}
+// Ties each stop to the settlement line(s) that charged it. Each line is used once.
+// Worked out fresh every time, so a waiting stop fills in when its settlement is loaded.
+function swiftFuelMatches() {
+  const day = x => parseReceiptDate(x.date, x.savedAt).getTime();
+  const sheets = settlements.filter(s => s.settlementType !== 'catchup').slice().sort((a, b) => day(a) - day(b));
+  const used = new Set(), found = {};
+  receipts.filter(r => r.swiftFuel).slice().sort((a, b) => day(a) - day(b)).forEach(r => {
+    const want = Math.round(r.amount * 100);
+    for (const sv of sheets) {
+      const gap = (day(sv) - day(r)) / 86400000;
+      if (gap < -1 || gap > 25) continue;
+      const cities = {};
+      (sv.deductions || []).filter(d => isSwiftFuelLine(d) && parseFloat(d.amount) > 0 && !used.has(d)).forEach(d => {
+        const city = d.label.split('-')[0].trim().toUpperCase();
+        (cities[city] = cities[city] || []).push(d);
+      });
+      const hits = [];
+      Object.values(cities).forEach(list => {
+        const sets = list.reduce((all, d) => all.concat(all.map(s => s.concat(d))), [[]]).filter(s => s.length);
+        const hit = sets.sort((a, b) => a.length - b.length).find(s => s.reduce((t, d) => t + Math.round(parseFloat(d.amount) * 100), 0) === want);
+        if (hit) hits.push(hit);
+      });
+      if (!hits.length) continue;
+      if (hits.length > 1) { found[r.id] = { unsure: true }; return; } // two different cities fit: do not pick one
+      hits[0].forEach(d => used.add(d));
+      found[r.id] = { date: sv.date, lines: hits[0].map(d => d.label + ' $' + fmt(d.amount)).join(' + ') };
+      return;
+    }
+  });
+  return found;
+}
+function swiftFuelRows(r, m) {
+  const row = (l, v) => v ? `<div class="receipt-detail-row"><span class="receipt-detail-label">${l}</span><span class="receipt-detail-value">${maintEsc(v)}</span></div>` : '';
+  return row('Price per gallon', '$' + r.price) + row('Station', r.station) + row('Invoice #', r.invoice)
+    + (m && m.lines ? row('Settlement', m.date) + row('Settlement line', m.lines)
+      : row('Settlement', m && m.unsure ? 'Two lines match this amount. Not picked.' : 'No matching line yet'))
+    + '<div style="color:#bbb;font-size:13px;line-height:1.5;margin:10px 0;padding:10px;background:#0d0d0d;border-radius:8px">Proof only. Not counted in expenses.</div>';
+}
+function renderSwiftBar() {
+  const el = document.getElementById('swiftBar');
+  const s = receipts.filter(r => r.swiftFuel);
+  el.innerHTML = !s.length ? '' : `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;background:#1a1a1a;border:1px solid #f0a500;border-radius:10px;padding:12px;margin-bottom:12px;font-size:14px"><div><b>⛽ Swift fuel report</b><br>${s.length} stops · $${fmt(s.reduce((a, r) => a + r.amount, 0))}</div><button class="btn btn-dark" style="width:auto;margin:0" onclick="swiftOnly=!swiftOnly;renderReceipts()">${swiftOnly ? 'Show all' : 'Show only these'}</button></div>`;
+}
+
 async function handleSettlementPdf(input) {
   const file = input.files[0];
   if (!file) return;
@@ -2546,12 +2708,15 @@ function renderReceipts() {
   if (!token) return;
   const searchEl = document.getElementById('receiptSearchInput');
   const q = searchEl ? searchEl.value.trim().toLowerCase() : '';
-  const list = q ? receipts.filter(r =>
+  let list = q ? receipts.filter(r =>
     (r.vendor||'').toLowerCase().includes(q) ||
     (r.category||'').toLowerCase().includes(q) ||
     (r.notes||'').toLowerCase().includes(q) ||
     (r.date||'').toLowerCase().includes(q)
   ) : receipts;
+  renderSwiftBar();
+  if (swiftOnly && receipts.some(r => r.swiftFuel)) list = list.filter(r => r.swiftFuel);
+  const fuelMatch = swiftFuelMatches();
   if (!list.length) {
     el.innerHTML = q
       ? `<div class="empty"><div class="empty-icon">🔍</div><p>No receipts match "${searchEl.value.trim()}".</p></div>`
@@ -2561,7 +2726,7 @@ function renderReceipts() {
   el.innerHTML = list.map(r => `
     <div class="receipt-item">
       <div class="receipt-item-header" onclick="toggle('d${r.id}')">
-        ${r.photoThumb ? `<img class="receipt-thumb" src="${r.photoThumb}">` : `<div class="receipt-thumb-placeholder">${r.manual ? '✏️' : '🧾'}</div>`}
+        ${r.photoThumb ? `<img class="receipt-thumb" src="${r.photoThumb}" ${r.swiftFuel ? 'style="object-position:left"' : ''}>` : `<div class="receipt-thumb-placeholder">${r.manual ? '✏️' : '🧾'}</div>`}
         <div class="receipt-info"><div class="receipt-vendor">${r.vendor}</div><div class="receipt-meta">${r.date} · ${r.category}</div></div>
         <div class="receipt-amount">$${fmt(r.amount)}</div>
       </div>
@@ -2576,7 +2741,7 @@ function renderReceipts() {
         ${r.category === 'Fuel' && r.odometer ? `<div class="receipt-detail-row"><span class="receipt-detail-label">Odometer</span><span class="receipt-detail-value">${r.odometer}</span></div>` : ''}
         ${r.category === 'Fuel' && r.mpg ? `<div class="receipt-detail-row"><span class="receipt-detail-label">MPG This Tank</span><span class="receipt-detail-value" style="color:#2ed573">${r.mpg}</span></div>` : ''}
         <div class="receipt-detail-row"><span class="receipt-detail-label">Notes</span><span class="receipt-detail-value">${r.notes}</span></div>
-        ${receiptCategoryPicker(r.id, r.category, false)}
+        ${r.swiftFuel ? swiftFuelRows(r, fuelMatch[r.id]) : receiptCategoryPicker(r.id, r.category, false)}
         ${maintReceiptLine(r.id)}
         <button class="btn-delete" onclick="event.stopPropagation();delReceipt('${r.id}','${r.photoFileId||''}')">🗑️ Delete</button>
       </div>
@@ -2640,7 +2805,8 @@ function fuelOnSettlement(r) {
     return Object.values(cities).some(list => list.reduce((sums, c) => sums.concat(sums.map(s => s + c)), [0]).includes(want));
   });
 }
-function receiptCounts(r) { return r.category !== 'Fuel' || !fuelOnSettlement(r); }
+// A stop from Swift's fuel report is proof only - it never adds money.
+function receiptCounts(r) { return !r.swiftFuel && (r.category !== 'Fuel' || !fuelOnSettlement(r)); }
 // ── P&L ──
 function parseReceiptDate(dateStr, fallback) {
   if (dateStr && dateStr.includes('/')) {
@@ -5593,5 +5759,3 @@ async function billsAdd() {
 </script>
 </body>
 </html>
-
-
