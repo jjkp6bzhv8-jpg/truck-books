@@ -1655,6 +1655,7 @@ function tbSettlementRows() {
     + tbInput('Total Deductions', r.totalDeductions, set('totalDeductions'), isNaN(tbNum(r.totalDeductions)), 'amount')
     + asks
     + counted.map(d => '<div class="result-row"><span class="result-label">' + d.label + ' <span style="color:#555;font-size:11px">[' + d.category + ']</span></span><span class="result-value" style="color:' + (d.amount < 0 ? '#2ed573' : '#e94560') + '">' + (d.amount < 0 ? '+' : '-') + '$' + fmt(Math.abs(parseFloat(d.amount || 0))) + '</span></div>').join('')
+    + advanceRows({ ...r, settlementType }, 'result-row')
     + (off ? '<div style="color:#f0a500;font-size:13px;padding:8px 0">⚠️ The lines add up to $' + fmt(off.sum) + ' but the total says $' + fmt(off.total) + '. Check the sheet before you save.</div>' : '')
     + '<div class="result-row" style="border-top:1px solid #333;margin-top:4px;padding-top:8px"><span class="result-label" style="color:#f0f0f0;font-weight:700">Net After Deductions</span><span class="result-value" style="color:#2ed573;font-size:16px">' + money(net) + '</span></div>';
 }
@@ -2636,7 +2637,7 @@ function renderSettlements() {
     const deductionRows = counted.map(function(d) {
       const amt = parseFloat(d.amount||0);
       return '<div class="deduction-row"><span class="deduction-label">' + d.label + (d.category ? ' <span style="color:#555;font-size:11px">['+d.category+']</span>' : '') + '</span><span class="deduction-value"' + (amt < 0 ? ' style="color:#2ed573"' : '') + '>' + (amt < 0 ? '+$' : '-$') + fmt(Math.abs(amt)) + '</span></div>';
-    }).join('');
+    }).join('') + advanceRows(s, 'deduction-row');
     return '<div class="settlement-item">'
       + '<div class="settlement-header" onclick="toggleSettlement(\'sd' + s.id + '\')">'
       + '<div class="settlement-info"><div class="settlement-date">' + s.date + typeLabel + '</div>'
@@ -2861,16 +2862,23 @@ const SWIFT_LINES = [                                                // the same
   [/collision insurance|glass coverage|bobtail|^DBD$/i, 'Insurance'], [/^OCC\/ACC/i, 'Cargo/Occupational Insurance'],
   [/communications equipment/i, 'Phone'], [/^FHUT$/i, 'Permits & Licensing'], [/best pass/i, 'Tolls'], [/^MKUP AUDIT/i, 'Office/Admin']
 ];
+// A $106 GACEC line is a cash advance: Scott's own money, not an expense. The $5 fee beside it still counts.
+function isCashAdvance(d) { return /^GACEC/i.test((d.label || '').trim()) && Math.abs(parseFloat(d.amount) - 106) < 0.005; }
+function advanceTotal(sv) { return sv.settlementType === 'catchup' ? 0 : (sv.deductions || []).filter(isCashAdvance).reduce((a, d) => a + parseFloat(d.amount), 0); }
+function advanceRows(sv, cls) {
+  return advanceTotal(sv) ? '<div class="' + cls + '"><span style="color:#888;font-size:12px">Cash advance, not counted as an expense</span><span style="color:#888;font-size:12px">$' + fmt(advanceTotal(sv)) + '</span></div>' : '';
+}
 function isSwiftFuelLine(d) { return SWIFT_FUEL.test((d.label || '').trim()); }
 function settlementLines(sv, multi) {
   const lines = sv.deductions || [];
   if (sv.settlementType === 'catchup') return lines.filter(d => !d.skip); // JB Hunt year-to-date sheet: left exactly as it was
-  return lines.filter(d => !(multi && BAL_FWD.test(d.label || ''))).map(d => {
+  return lines.filter(d => !(multi && BAL_FWD.test(d.label || '')) && !isCashAdvance(d)).map(d => {
     let category = d.category || 'Other';
     if (isSwiftFuelLine(d)) category = 'Fuel';
     else if (/fuel\s*tax/i.test(d.label || '')) category = 'Taxes/IFTA';
     else if (REPAIR_ORDER.test(d.label || '')) category = 'Truck Maintenance';
     else if (category === 'Fuel') category = 'Other';
+    else if (/^GACEC120261013094257/i.test(d.label || '')) category = 'Lumper Fee'; // 10/15 lumper on the Comdata card, and its $5 fee
     const known = SWIFT_LINES.find(x => x[0].test(d.label || ''));
     if (known) category = known[1];
     return { label: d.label, amount: parseFloat(d.amount || 0), category };
@@ -2992,7 +3000,7 @@ function renderPL() {
       const balFwd = balFwdTotal(sv);
       total -= balFwd;
     }
-    return s + total;
+    return s + total - advanceTotal(sv);
   }, 0);
 
   const totalExpenses = receiptExpenses + settlementDeductionTotal;
@@ -3076,7 +3084,7 @@ function renderHome() {
   const settlementDeductions = yearSettlements.reduce((s,sv) => {
     let total = sv.totalDeductions ? parseFloat(sv.totalDeductions) : (sv.deductions||[]).filter(d=>!d.skip && parseFloat(d.amount||0)>0).reduce((a,d)=>a+parseFloat(d.amount||0),0);
     const balFwd = balFwdTotal(sv);
-    return s + total - balFwd;
+    return s + total - balFwd - advanceTotal(sv);
   }, 0);
   const totalExpenses = receiptExpenses + settlementDeductions;
   const totalIncome = yearSettlements.reduce((s,sv) => s + sv.gross, 0);
@@ -3390,7 +3398,7 @@ function generateExport() {
       const balFwd = balFwdTotal(sv);
       t -= balFwd;
     }
-    return s + t;
+    return s + t - advanceTotal(sv);
   }, 0);
   const totalExpenses = receiptExpenses + settlementDeductionTotal;
   const netProfit = totalIncome - totalExpenses;
