@@ -2277,8 +2277,7 @@ async function processAllSettlementPages() {
     } catch(parseErr) {
       throw new Error('AI response was cut off or not valid JSON. This usually happens with settlements that have a lot of deduction lines.');
     }
-    const skipped = (settlementCurrentResult.deductions||[]).filter(d => d.skip);
-    const counted = (settlementCurrentResult.deductions||[]).filter(d => !d.skip);
+    const counted = settlementLines({ ...settlementCurrentResult, settlementType }, false);
     const totalDeductions = parseFloat(settlementCurrentResult.totalDeductions || 0);
     const net = parseFloat(settlementCurrentResult.gross) - totalDeductions;
     const typeLabel = settlementType === 'catchup' ? ' (YTD Catch-up)' : '';
@@ -2286,8 +2285,7 @@ async function processAllSettlementPages() {
       <div class="result-row"><span class="result-label">Period</span><span class="result-value">${settlementCurrentResult.date}${typeLabel}</span></div>
       <div class="result-row"><span class="result-label">Gross Pay</span><span class="result-value" style="color:#2ed573">$${fmt(parseFloat(settlementCurrentResult.gross))}</span></div>
       <div class="result-row"><span class="result-label">Total Deductions</span><span class="result-value" style="color:#e94560">-$${fmt(totalDeductions)}</span></div>
-      ${counted.map(d=>`<div class="result-row"><span class="result-label">${d.label} <span style="color:#555;font-size:11px">[${d.category}]</span></span><span class="result-value" style="color:#e94560">-$${fmt(parseFloat(d.amount||0))}</span></div>`).join('')}
-      ${skipped.map(d=>`<div class="result-row"><span class="result-label">${d.label}</span><span class="result-value deduction-skipped">skipped (fuel logged separately)</span></div>`).join('')}
+      ${counted.map(d=>`<div class="result-row"><span class="result-label">${d.label} <span style="color:#555;font-size:11px">[${d.category}]</span></span><span class="result-value" style="color:${d.amount < 0 ? '#2ed573' : '#e94560'}">${d.amount < 0 ? '+' : '-'}$${fmt(Math.abs(parseFloat(d.amount||0)))}</span></div>`).join('')}
       <div class="result-row" style="border-top:1px solid #333;margin-top:4px;padding-top:8px"><span class="result-label" style="color:#f0f0f0;font-weight:700">Net After Deductions</span><span class="result-value" style="color:#2ed573;font-size:16px">$${fmt(net)}</span></div>`;
     document.getElementById('settlementAiResult').style.display = 'block';
     document.getElementById('settlementSaveBtn').style.display = 'block';
@@ -2381,15 +2379,16 @@ function renderSettlements() {
   const el = document.getElementById('settlementsList');
   if (!settlements.length) { el.innerHTML = '<div class="empty"><div class="empty-icon">📄</div><p>No settlements yet.<br>Scan your first settlement sheet!</p></div>'; return; }
   el.innerHTML = settlements.map(function(s) {
-    const counted = (s.deductions||[]).filter(function(d) { return !d.skip; });
+    const counted = settlementLines(s, false);
     const photoImg = s.photoThumb ? '<img class="receipt-full-img" src="' + s.photoThumb + '" onclick="openFullImg(this.src)" style="cursor:zoom-in">' : '';
     const fileIds = s.photoFileIds && s.photoFileIds.length ? s.photoFileIds : (s.photoFileId ? [s.photoFileId] : []);
     const photoLink = fileIds.map(function(fid, idx) {
       return '<a href="https://drive.google.com/file/d/' + fid + '/view" target="_blank" style="display:block;text-align:center;color:#e94560;font-size:13px;margin-bottom:6px">📎 View Page ' + (idx+1) + ' in Google Drive</a>';
     }).join('');
     const typeLabel = s.settlementType === 'catchup' ? ' <span style="color:#e94560;font-size:11px">[YTD]</span>' : '';
-    const deductionRows = (s.deductions||[]).map(function(d) {
-      return '<div class="deduction-row"><span class="deduction-label">' + d.label + (d.category ? ' <span style="color:#555;font-size:11px">['+d.category+']</span>' : '') + '</span><span class="' + (d.skip?'deduction-skipped':'deduction-value') + '">' + (d.skip?'skipped (fuel)':'-$'+fmt(d.amount)) + '</span></div>';
+    const deductionRows = counted.map(function(d) {
+      const amt = parseFloat(d.amount||0);
+      return '<div class="deduction-row"><span class="deduction-label">' + d.label + (d.category ? ' <span style="color:#555;font-size:11px">['+d.category+']</span>' : '') + '</span><span class="deduction-value"' + (amt < 0 ? ' style="color:#2ed573"' : '') + '>' + (amt < 0 ? '+$' : '-$') + fmt(Math.abs(amt)) + '</span></div>';
     }).join('');
     return '<div class="settlement-item">'
       + '<div class="settlement-header" onclick="toggleSettlement(\'sd' + s.id + '\')">'
@@ -2599,6 +2598,49 @@ async function confirmDelete() {
 }
 
 // ── SUMMARY ──
+// ── SORTING SETTLEMENT LINES (fixed rules, no AI guessing) ──
+// Works on settlements already saved. Nothing saved is changed, only how it is shown and added up.
+const BAL_FWD = /bal(ance)?\s*(forward|fwd)/i;                       // last week's shortfall re-billed (any spelling)
+const SWIFT_FUEL = /^[A-Z][A-Z .]*-\s*(O\/O|OWNER?|OWNE)\b/i;        // city code + O/O (diesel) or OWNE (DEF), e.g. ROSSOH-O/O
+const REPAIR_ORDER = /\bR\/?O\s*(#|WD)/i;                            // R/O# 9938405
+const SWIFT_LINES = [                                                // the same charges Swift takes every week
+  [/interstate equip/i, 'Truck Payment'], [/maintenance reserve/i, 'Truck Maintenance'], [/performance escrow/i, 'Escrow/Advance'],
+  [/collision insurance|glass coverage|bobtail|^DBD$/i, 'Insurance'], [/^OCC\/ACC/i, 'Cargo/Occupational Insurance'],
+  [/communications equipment/i, 'Phone'], [/^FHUT$/i, 'Permits & Licensing'], [/best pass/i, 'Tolls'], [/^MKUP AUDIT/i, 'Office/Admin']
+];
+function isSwiftFuelLine(d) { return SWIFT_FUEL.test((d.label || '').trim()); }
+function settlementLines(sv, multi) {
+  const lines = sv.deductions || [];
+  if (sv.settlementType === 'catchup') return lines.filter(d => !d.skip); // JB Hunt year-to-date sheet: left exactly as it was
+  return lines.filter(d => !(multi && BAL_FWD.test(d.label || ''))).map(d => {
+    let category = d.category || 'Other';
+    if (isSwiftFuelLine(d)) category = 'Fuel';
+    else if (/fuel\s*tax/i.test(d.label || '')) category = 'Taxes/IFTA';
+    else if (REPAIR_ORDER.test(d.label || '')) category = 'Truck Maintenance';
+    else if (category === 'Fuel') category = 'Other';
+    const known = SWIFT_LINES.find(x => x[0].test(d.label || ''));
+    if (known) category = known[1];
+    return { label: d.label, amount: parseFloat(d.amount || 0), category };
+  });
+}
+function balFwdTotal(sv) { return (sv.deductions || []).filter(d => BAL_FWD.test(d.label || '')).reduce((a, d) => a + parseFloat(d.amount || 0), 0); }
+// A fuel receipt is proof only when a settlement already charged that fuel (same dollars, sheet dated within 25 days after).
+// One stop can be 2 or 3 lines from the same city (diesel + DEF). No match = Scott paid for it himself, so it counts.
+function fuelOnSettlement(r) {
+  const want = Math.round(parseFloat(r.amount) * 100), day = parseReceiptDate(r.date, r.savedAt).getTime();
+  return settlements.some(sv => {
+    if (sv.settlementType === 'catchup') return false;
+    const gap = (parseReceiptDate(sv.date, sv.savedAt).getTime() - day) / 86400000;
+    if (gap < -1 || gap > 25) return false;
+    const cities = {};
+    (sv.deductions || []).filter(isSwiftFuelLine).forEach(d => {
+      const cents = Math.round(parseFloat(d.amount || 0) * 100), city = d.label.split('-')[0].trim().toUpperCase();
+      if (cents > 0) (cities[city] = cities[city] || []).push(cents);
+    });
+    return Object.values(cities).some(list => list.reduce((sums, c) => sums.concat(sums.map(s => s + c)), [0]).includes(want));
+  });
+}
+function receiptCounts(r) { return r.category !== 'Fuel' || !fuelOnSettlement(r); }
 // ── P&L ──
 function parseReceiptDate(dateStr, fallback) {
   if (dateStr && dateStr.includes('/')) {
@@ -2684,8 +2726,8 @@ function renderPL() {
   const sList = filteredSettlements();
   const totalIncome = sList.reduce((s,r) => s + r.gross, 0);
 
-  // Receipt expenses (excludes Fuel - Comdata fuel is already included in settlement deductions)
-  const receiptExpenses = rList.filter(r => r.category !== 'Fuel').reduce((s,r) => s + r.amount, 0);
+  // Receipt expenses (leaves out card fuel - the settlement already has it)
+  const receiptExpenses = rList.filter(receiptCounts).reduce((s,r) => s + r.amount, 0);
 
   // Settlement deduction expenses (non-fuel)
   const settlementDeductionTotal = sList.reduce((s, sv) => {
@@ -2693,7 +2735,7 @@ function renderPL() {
     // Multi-settlement views: a "Balance Forward" line is just last week's shortfall re-billed.
     // Skip it here so it isn't counted as an expense twice across weeks.
     if (sList.length > 1) {
-      const balFwd = (sv.deductions||[]).filter(d => /balance\s*forward|balfwd/i.test(d.label||'')).reduce((a,d)=>a+parseFloat(d.amount||0),0);
+      const balFwd = balFwdTotal(sv);
       total -= balFwd;
     }
     return s + total;
@@ -2704,11 +2746,11 @@ function renderPL() {
 
   // Build category map from receipts
   const cats = {};
-  rList.forEach(r => { cats[r.category] = (cats[r.category]||0) + r.amount; });
+  rList.filter(receiptCounts).forEach(r => { cats[r.category] = (cats[r.category]||0) + r.amount; });
 
   // Add settlement deductions into category map
   sList.forEach(sv => {
-    (sv.deductions||[]).filter(d=>!d.skip).forEach(d => {
+    settlementLines(sv, sList.length > 1).forEach(d => {
       const cat = d.category || 'Other';
       cats[cat] = (cats[cat]||0) + parseFloat(d.amount||0);
     });
@@ -2723,11 +2765,11 @@ function renderPL() {
     sorted.forEach(function(entry, idx) {
       const cat = entry[0], amt = entry[1];
       const pct = totalExpenses > 0 ? Math.round(amt/totalExpenses*100) : 0;
-      const receiptItems = rList.filter(r=>r.category===cat)
-        .map(r => ({ label: (r.mixed ? '🛒 ' : '') + r.vendor + (r.mixed ? ' (business items)' : ''), date: r.date, amount: r.amount }));
+      const receiptItems = rList.filter(r=>r.category===cat && receiptCounts(r))
+        .map(r => ({ label: (r.mixed ? '🛒 ' : '') + r.vendor + (r.mixed ? ' (business items)' : '') + (r.category === 'Fuel' ? ' (paid yourself)' : ''), date: r.date, amount: r.amount }));
       const deductionItems = [];
       sList.forEach(sv => {
-        (sv.deductions||[]).filter(d=>!d.skip && (d.category||'Other')===cat).forEach(d => {
+        settlementLines(sv, sList.length > 1).filter(d=>d.category===cat || (!d.category && cat==='Other')).forEach(d => {
           deductionItems.push({ label: d.label, date: sv.date, amount: parseFloat(d.amount||0) });
         });
       });
@@ -2776,10 +2818,10 @@ function renderHome() {
   const year = now.getFullYear();
   const yearReceipts = allExpenseReceipts().filter(r => new Date(r.savedAt).getFullYear() === year);
   const yearSettlements = settlements.filter(s => new Date(s.savedAt).getFullYear() === year);
-  const receiptExpenses = yearReceipts.filter(r => r.category !== 'Fuel').reduce((s,r) => s + r.amount, 0);
+  const receiptExpenses = yearReceipts.filter(receiptCounts).reduce((s,r) => s + r.amount, 0);
   const settlementDeductions = yearSettlements.reduce((s,sv) => {
     let total = sv.totalDeductions ? parseFloat(sv.totalDeductions) : (sv.deductions||[]).filter(d=>!d.skip && parseFloat(d.amount||0)>0).reduce((a,d)=>a+parseFloat(d.amount||0),0);
-    const balFwd = (sv.deductions||[]).filter(d => /balance\s*forward|balfwd/i.test(d.label||'')).reduce((a,d)=>a+parseFloat(d.amount||0),0);
+    const balFwd = balFwdTotal(sv);
     return s + total - balFwd;
   }, 0);
   const totalExpenses = receiptExpenses + settlementDeductions;
@@ -3087,11 +3129,11 @@ function generateExport() {
   const eList = (type === 'eld' || type === 'all') ? eldLogs.filter(e => exportDateFilter(e.date, e.savedAt, from, to)) : [];
 
   const totalIncome = sList.reduce((s,sv) => s + (parseFloat(sv.gross)||0), 0);
-  const receiptExpenses = rList.filter(r => r.category !== 'Fuel').reduce((s,r) => s + (parseFloat(r.amount)||0), 0);
+  const receiptExpenses = rList.filter(receiptCounts).reduce((s,r) => s + (parseFloat(r.amount)||0), 0);
   const settlementDeductionTotal = sList.reduce((s, sv) => {
     let t = sv.totalDeductions ? parseFloat(sv.totalDeductions) : (sv.deductions||[]).filter(d=>!d.skip && parseFloat(d.amount||0) > 0).reduce((a,d)=>a+parseFloat(d.amount||0),0);
     if (sList.length > 1) {
-      const balFwd = (sv.deductions||[]).filter(d => /balance\s*forward|balfwd/i.test(d.label||'')).reduce((a,d)=>a+parseFloat(d.amount||0),0);
+      const balFwd = balFwdTotal(sv);
       t -= balFwd;
     }
     return s + t;
@@ -3100,8 +3142,8 @@ function generateExport() {
   const netProfit = totalIncome - totalExpenses;
 
   const cats = {};
-  rList.forEach(r => { cats[r.category] = (cats[r.category]||0) + (parseFloat(r.amount)||0); });
-  sList.forEach(sv => (sv.deductions||[]).filter(d=>!d.skip).forEach(d => {
+  rList.filter(receiptCounts).forEach(r => { cats[r.category] = (cats[r.category]||0) + (parseFloat(r.amount)||0); });
+  sList.forEach(sv => settlementLines(sv, sList.length > 1).forEach(d => {
     const c = d.category || 'Other';
     cats[c] = (cats[c]||0) + (parseFloat(d.amount)||0);
   }));
