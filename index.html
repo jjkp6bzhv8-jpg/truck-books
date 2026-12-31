@@ -124,6 +124,9 @@
   .scan-choice-btn { flex: 1; padding: 14px 8px; border: 2px dashed #333; border-radius: 12px; background: #111; color: #888; font-size: 13px; font-weight: 600; cursor: pointer; text-align: center; transition: all 0.15s; }
   .scan-choice-btn .sc-icon { font-size: 28px; margin-bottom: 4px; }
   .scan-choice-btn:active { border-color: #e94560; color: #e94560; }
+  #dropBox { display: none; padding: 26px 12px; margin-bottom: 12px; border: 2px dashed #555; border-radius: 12px; background: #111; color: #aaa; font-size: 15px; font-weight: 600; text-align: center; }
+  #dropBox.over { border-color: #2ed573; background: #14251a; color: #2ed573; }
+  @media (hover: hover) and (pointer: fine) { #dropBox { display: block; } }
 
   /* SETTLEMENTS */
   .settlement-item { background: #1a1a1a; border: 1px solid #2a2a2a; border-radius: 10px; margin-bottom: 10px; overflow: hidden; }
@@ -639,6 +642,8 @@
               Manual Entry
             </div>
           </div>
+          <div id="dropBox">📥 Drop receipts here<div style="font-size:12px;font-weight:400;color:#888;margin-top:4px">Pictures or PDFs, one or a bunch</div></div>
+          <div id="dropStatus" style="display:none;background:#14251a;border:1px solid #2ed573;border-radius:10px;padding:12px;margin-bottom:12px;font-size:14px;color:#ddd"></div>
           <input type="file" id="cameraInput" accept="image/*" capture="environment" onchange="handlePhoto(this)" style="display:none">
           <input type="file" id="libraryInput" accept="image/*" onchange="handlePhoto(this)" style="display:none">
           <img id="receiptPreview" alt="Receipt preview">
@@ -1589,9 +1594,15 @@ function saveApiKey() {
 function handlePhoto(input) {
   const file = input.files[0];
   if (!file) return;
-  currentPhotoBlob = file;
+  dropPause();
+  input.value = '';
+  startReceiptPhoto(file);
+}
+function startReceiptPhoto(file) {
+  currentPhotoBlob = file; currentPhoto = null; currentResult = null;
   const reader = new FileReader();
   reader.onload = e => {
+    if (currentPhotoBlob !== file) return;
     currentPhoto = e.target.result;
     const img = document.getElementById('receiptPreview');
     img.src = currentPhoto; img.style.display = 'block';
@@ -1603,8 +1614,139 @@ function handlePhoto(input) {
     scanWithAI(file);
   };
   reader.readAsDataURL(file);
-  input.value = '';
 }
+
+// ── DROP RECEIPTS (Mac) ──
+// Dropped files wait in line. Each one is read, checked and saved by hand, one at a time.
+let dropQueue = [], dropCurrent = null, dropTotal = 0, dropSaved = 0, dropMissed = [];
+function dropIsPdf(f) { return f.type === 'application/pdf' || /\.pdf$/i.test(f.name); }
+function dropIsPicture(f) { return /^image\//.test(f.type) || /\.(jpe?g|png|heic|heif|webp|gif)$/i.test(f.name); }
+async function dropReadEntry(entry) {
+  if (entry.isFile) return [await new Promise((ok, no) => entry.file(ok, no))];
+  const reader = entry.createReader(), out = [];
+  for (;;) {
+    const batch = await new Promise((ok, no) => reader.readEntries(ok, no));
+    if (!batch.length) return out;
+    for (const e of batch) out.push(...await dropReadEntry(e));
+  }
+}
+async function dropFiles(dt) {
+  // These must be read before anything else runs, or the browser clears them.
+  const entries = Array.from(dt.items || []).map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  const plain = Array.from(dt.files || []);
+  if (!token) return showToast('Sign in to Google Drive first');
+  if (!receiptsLoaded) return showToast('Receipts did not load — refresh and try again');
+  if (!localStorage.getItem('tb_key')) return showToast('Add your API key in Settings');
+  let files = [];
+  try {
+    if (entries.length) for (const e of entries) files.push(...await dropReadEntry(e));
+    else files = plain;
+  } catch(e) { console.error(e); return showToast('Could not open what you dropped. Try again.'); }
+  files = files.filter(f => !f.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  if (!files.length) return showToast('No receipts found in there');
+  if (!dropCurrent && !dropQueue.length) { dropTotal = 0; dropSaved = 0; dropMissed = []; }
+  for (const f of files) {
+    dropTotal++;
+    if (dropIsPdf(f) || dropIsPicture(f)) dropQueue.push(f);
+    else dropMissed.push(f.name + ' (not a picture or PDF)');
+  }
+  if (dropCurrent || currentPhotoBlob) dropShow(); else dropNext();
+}
+function dropShow(note) {
+  const box = document.getElementById('dropStatus'), n = dropQueue.length;
+  if (!dropTotal) { box.style.display = 'none'; return; }
+  let html;
+  if (dropCurrent || n) {
+    html = (dropCurrent ? '<b>Now: ' + maintEsc(dropCurrent.name) + '</b><br>' : '') + (note ? maintEsc(note) + '<br>' : '')
+      + dropSaved + ' saved, ' + n + ' waiting' + (dropMissed.length ? ', ' + dropMissed.length + ' not saved' : '')
+      + (n ? ' <button class="bill-small-btn" onclick="dropStop()">Stop the rest</button>' : '');
+  } else {
+    html = '<b>Done. ' + dropSaved + ' of ' + dropTotal + ' saved.</b>'
+      + (dropMissed.length ? '<br>Not saved:<br>' + dropMissed.map(m => '• ' + maintEsc(m)).join('<br>') : '')
+      + '<br><button class="bill-small-btn" onclick="dropClear()">OK</button>';
+  }
+  box.innerHTML = html; box.style.display = 'block';
+}
+function dropClear() { dropTotal = 0; dropSaved = 0; dropMissed = []; dropShow(); }
+function dropStop() {
+  dropQueue.forEach(f => dropMissed.push(f.name + ' (stopped)'));
+  dropQueue = []; dropShow();
+}
+// Called when the receipt on screen is saved or cancelled.
+function dropDone(saved) {
+  if (dropCurrent) { if (saved) dropSaved++; else dropMissed.push(dropCurrent.name + ' (cancelled)'); }
+  dropCurrent = null;
+  if (dropQueue.length) dropNext(); else dropShow();
+}
+// A photo picked the normal way goes first. The dropped one goes back in line.
+function dropPause() {
+  if (dropCurrent) { dropQueue.unshift(dropCurrent); dropCurrent = null; dropShow(); }
+}
+async function dropNext() {
+  const f = dropQueue.shift();
+  if (!f) { dropCurrent = null; return dropShow(); }
+  dropCurrent = f; dropShow(dropIsPdf(f) ? 'Opening the PDF...' : '');
+  let photo = f, pages = 1;
+  try {
+    if (dropIsPdf(f)) { photo = await dropPdfPhoto(f); pages = photo.tbPages.length; }
+    else await dropOpenPicture(f);
+  } catch(e) {
+    console.error(e);
+    if (dropCurrent !== f) return;
+    dropMissed.push(f.name + ' (' + (e.tbWhy || 'could not open it') + ')');
+    return dropNext();
+  }
+  if (dropCurrent !== f) return;
+  dropShow(pages > 1 ? 'This PDF has ' + pages + ' pages. It saves as ONE receipt.' : '');
+  startReceiptPhoto(photo);
+}
+function dropOpenPicture(f) {
+  return new Promise((ok, no) => {
+    const img = new Image(), url = URL.createObjectURL(f);
+    img.onload = () => { URL.revokeObjectURL(url); ok(); };
+    img.onerror = () => { URL.revokeObjectURL(url); no(new Error('Picture will not open')); };
+    img.src = url;
+  });
+}
+// Turns a PDF into one tall picture for Drive. The AI gets each page by itself so the print stays readable.
+async function dropPdfPhoto(f) {
+  await loadPdfJs();
+  const pdf = await window.pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise;
+  if (pdf.numPages > 8) throw Object.assign(new Error('PDF too long'), { tbWhy: pdf.numPages + ' pages, too long for one receipt' });
+  const toJpg = c => new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(new Error('Could not make a picture')), 'image/jpeg', 0.9));
+  const sheets = [], pages = [];
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const page = await pdf.getPage(n), base = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: 1500 / Math.max(base.width, base.height) });
+    const c = document.createElement('canvas');
+    c.width = Math.round(viewport.width); c.height = Math.round(viewport.height);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    sheets.push(c); pages.push(await toJpg(c));
+  }
+  const all = document.createElement('canvas');
+  all.width = Math.max(...sheets.map(c => c.width)); all.height = sheets.reduce((a, c) => a + c.height, 0);
+  const ctx = all.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, all.width, all.height);
+  let y = 0;
+  sheets.forEach(c => { ctx.drawImage(c, 0, y); y += c.height; });
+  const photo = await toJpg(all);
+  photo.tbPages = pages; photo.tbMax = Math.max(all.width, all.height);
+  return photo;
+}
+(function() {
+  const box = document.getElementById('dropBox');
+  const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  // A file dropped outside the box must not make the browser leave the app.
+  window.addEventListener('dragover', e => { if (!hasFiles(e)) return; e.preventDefault(); const on = box.contains(e.target); box.classList.toggle('over', on); e.dataTransfer.dropEffect = on ? 'copy' : 'none'; });
+  window.addEventListener('dragleave', e => { if (!e.relatedTarget) box.classList.remove('over'); });
+  window.addEventListener('drop', e => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); box.classList.remove('over');
+    if (box.contains(e.target)) dropFiles(e.dataTransfer);
+  });
+})();
 
 // ── NO GUESSING ──
 // If a number, date or picture can't be read, the app stops and asks.
@@ -1694,17 +1836,18 @@ async function scanWithAI(file) {
   if (!key) { showToast('Add your API key in Settings'); return; }
   document.getElementById('spinner').style.display = 'block';
   document.getElementById('receiptErrorBox').style.display = 'none';
-  const b64 = await compress(file, 1000, 0.8);
+  const pics = file.tbPages ? await Promise.all(file.tbPages.map(p => compress(p, 1500, 0.85))) : [await compress(file, 1000, 0.8)];
   try {
     const r = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
       body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 800, messages: [{ role: 'user', content: [
-        { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64.split(',')[1] }},
-        { type: 'text', text: 'Read this receipt. Respond ONLY with JSON: {"vendor":"name","date":"MM/DD/YYYY","amount":"45.23","category":"Fuel or Truck Maintenance or Truck Payment or Insurance or Permits & Licensing or Tolls or Meals or Hotel/Lodging or Office/Admin or Phone or Scales/Weigh Stations or Truck Supplies or Tools & Equipment or Other","gallons":"","odometer":"","shop_invoice":false,"mileage":"","work_done":""}. For gallons and odometer: only fill in if this is a Fuel receipt AND the value is clearly printed on the receipt. Otherwise leave as empty string. Use category Truck Maintenance for truck oil, filters, fluids, parts, and repair shop invoices. shop_invoice: true ONLY if this is a repair shop or dealer service invoice (labor/service done on the truck), false for parts stores, truck stops and retail. mileage: the vehicle mileage/odometer printed on a shop invoice, else empty string. work_done: for Truck Maintenance only, a short plain description of the service or parts (e.g. "Oil change, 2 fuel filters"), else empty string. Also add "maint_items": a list of which of these were done or bought, using only these ids: oil (engine oil and/or oil filter), fuel (diesel fuel filters), cabin (cabin air filter), trans (transmission fluid/filter), rear (rear axle/differential fluid), front (front axle/differential fluid), tcase (transfer case fluid), coolant. Empty list if none. Fuel additives and DEF are NOT items.' + TB_RULES }
+        ...pics.map(p => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: p.split(',')[1] }})),
+        { type: 'text', text: (pics.length > 1 ? 'These pictures are the pages of one document. ' : '') + 'Read this receipt. Respond ONLY with JSON: {"vendor":"name","date":"MM/DD/YYYY","amount":"45.23","category":"Fuel or Truck Maintenance or Truck Payment or Insurance or Permits & Licensing or Tolls or Meals or Hotel/Lodging or Office/Admin or Phone or Scales/Weigh Stations or Truck Supplies or Tools & Equipment or Other","gallons":"","odometer":"","shop_invoice":false,"mileage":"","work_done":""}. For gallons and odometer: only fill in if this is a Fuel receipt AND the value is clearly printed on the receipt. Otherwise leave as empty string. Use category Truck Maintenance for truck oil, filters, fluids, parts, and repair shop invoices. shop_invoice: true ONLY if this is a repair shop or dealer service invoice (labor/service done on the truck), false for parts stores, truck stops and retail. mileage: the vehicle mileage/odometer printed on a shop invoice, else empty string. work_done: for Truck Maintenance only, a short plain description of the service or parts (e.g. "Oil change, 2 fuel filters"), else empty string. Also add "maint_items": a list of which of these were done or bought, using only these ids: oil (engine oil and/or oil filter), fuel (diesel fuel filters), cabin (cabin air filter), trans (transmission fluid/filter), rear (rear axle/differential fluid), front (front axle/differential fluid), tcase (transfer case fluid), coolant. Empty list if none. Fuel additives and DEF are NOT items.' + TB_RULES }
       ]}]})
     });
     const d = await r.json();
+    if (currentPhotoBlob !== file) return; // cancelled while it was reading: never mix it into the next receipt
     if (d.error) throw new Error(d.error.message || 'API error');
     if (!d.content || !d.content[0] || !d.content[0].text) throw new Error('Empty response from AI');
     let rawText = d.content[0].text.replace(/```json|```/g,'').trim();
@@ -1761,6 +1904,7 @@ async function scanWithAI(file) {
     document.getElementById('aiResult').style.display = 'block';
     document.getElementById('saveBtn').style.display = 'block';
   } catch(e) {
+    if (currentPhotoBlob !== file) return;
     document.getElementById('receiptErrorMsg').textContent = e.message || 'Unknown error. Try again.';
     document.getElementById('receiptErrorBox').style.display = 'block';
     console.error(e);
@@ -2749,7 +2893,7 @@ async function doSaveReceipt() {
     const id = Date.now().toString();
     // Full-res for Drive upload, small thumb for JSON (keeps receipts.json fast to load)
     const [fullRes, thumb] = await Promise.all([
-      compress(currentPhotoBlob, 1200, 0.75),
+      compress(currentPhotoBlob, currentPhotoBlob.tbMax || 1200, 0.75),
       compressReceiptPreview(currentPhotoBlob)
     ]);
     const photoBlob = await fetch(fullRes).then(r => r.blob());
@@ -2782,6 +2926,7 @@ async function doSaveReceipt() {
     window.scrollTo(0, 0);
     document.documentElement.scrollTop = 0;
     document.body.scrollTop = 0;
+    dropDone(true);
   } catch(e) {
     btn.textContent = '💾 Save to Google Drive'; btn.disabled = false;
     hideLoading();
@@ -3351,6 +3496,7 @@ function cancelScan() {
   document.getElementById('saveBtn').style.display = 'none';
   document.getElementById('cancelScanBtn').style.display = 'none';
   document.getElementById('spinner').style.display = 'none';
+  dropDone(false);
 }
 
 // ── EXPORT / AUDIT REPORT ──
