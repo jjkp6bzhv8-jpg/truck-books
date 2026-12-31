@@ -545,6 +545,7 @@
     <!-- Signed in stats -->
     <div id="homeStats" style="display:none">
       <div id="homeMaintDue"></div>
+      <div class="filter-row" id="homeYears" style="display:none"></div>
       <div class="home-stat-grid">
         <div class="home-stat">
           <div class="home-stat-label">Total Income</div>
@@ -729,12 +730,14 @@
   <div class="section" id="tab-pl">
     <div class="filter-row">
       <div class="filter-btn" onclick="setFilter('year',this)">This Year</div>
+      <div class="filter-btn" onclick="setFilter('lastyear',this)">Last Year</div>
       <div class="filter-btn" onclick="setFilter('month',this)">This Month</div>
       <div class="filter-btn active" onclick="setFilter('week',this)">This Week</div>
-      <div class="filter-btn" onclick="setFilter('pick',this)">Pick Month</div>
+      <div class="filter-btn" onclick="setFilter('pick',this)">Pick Date</div>
     </div>
     <div id="plPickerRow" style="display:none;gap:8px;margin-bottom:12px">
       <select id="plPickMonth" onchange="renderPL()" style="flex:1">
+        <option value="-1">Whole Year</option>
         <option value="0">January</option>
         <option value="1">February</option>
         <option value="2">March</option>
@@ -3064,6 +3067,7 @@ function filteredReceipts() {
   return allExpenseReceipts().filter(r => {
     const d = parseReceiptDate(r.date, r.savedAt);
     if (activeFilter === 'year') return d.getFullYear() === now.getFullYear();
+    if (activeFilter === 'lastyear') return d.getFullYear() === now.getFullYear() - 1;
     if (activeFilter === 'month') return d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
     if (activeFilter === 'week') {
       // Pay week: Thursday to Wednesday
@@ -3076,7 +3080,7 @@ function filteredReceipts() {
     if (activeFilter === 'pick') {
       const m = parseInt(document.getElementById('plPickMonth')?.value ?? now.getMonth());
       const y = parseInt(document.getElementById('plPickYear')?.value ?? now.getFullYear());
-      return d.getFullYear() === y && d.getMonth() === m;
+      return d.getFullYear() === y && (m === -1 || d.getMonth() === m);
     }
     return true;
   });
@@ -3087,6 +3091,7 @@ function filteredSettlements() {
     const d = parseReceiptDate(s.date, s.savedAt);
     const isYTD = s.settlementType === 'catchup';
     if (activeFilter === 'year') return d.getFullYear() === now.getFullYear();
+    if (activeFilter === 'lastyear') return d.getFullYear() === now.getFullYear() - 1;
     if (activeFilter === 'month') return !isYTD && d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth();
     if (activeFilter === 'week') {
       if (isYTD) return false;
@@ -3097,10 +3102,10 @@ function filteredSettlements() {
       return d >= weekStart && d <= weekEnd;
     }
     if (activeFilter === 'pick') {
-      if (isYTD) return false;
       const m = parseInt(document.getElementById('plPickMonth')?.value ?? now.getMonth());
+      if (isYTD && m !== -1) return false;
       const y = parseInt(document.getElementById('plPickYear')?.value ?? now.getFullYear());
-      return d.getFullYear() === y && d.getMonth() === m;
+      return d.getFullYear() === y && (m === -1 || d.getMonth() === m);
     }
     return true;
   });
@@ -3214,6 +3219,9 @@ function renderPL() {
 }
 
 // ── HOME ──
+let homeYear = null; // null = the current year
+function homeItemYear(x) { return parseReceiptDate(x.date, x.savedAt).getFullYear(); }
+function setHomeYear(y) { homeYear = y === new Date().getFullYear() ? null : y; renderHome(); }
 function renderHome() {
   const now = new Date();
   const dateStr = now.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
@@ -3221,10 +3229,15 @@ function renderHome() {
   if (el) el.textContent = dateStr;
   if (!token) return;
   renderHomeMaintDue();
-  // This year stats
-  const year = now.getFullYear();
-  const yearReceipts = allExpenseReceipts().filter(r => new Date(r.savedAt).getFullYear() === year);
-  const yearSettlements = settlements.filter(s => new Date(s.savedAt).getFullYear() === year);
+  // One year at a time, by the date on the receipt or settlement (same as P&L)
+  const year = homeYear || now.getFullYear();
+  const homeReceipts = allExpenseReceipts();
+  const years = [...new Set([now.getFullYear(), year, ...homeReceipts.map(homeItemYear), ...settlements.map(homeItemYear)])].filter(y => y > 2000).sort((a,b) => b-a);
+  const yearRow = document.getElementById('homeYears');
+  yearRow.style.display = years.length > 1 ? 'flex' : 'none';
+  yearRow.innerHTML = years.map(y => '<div class="eld-year-btn' + (y === year ? ' active' : '') + '" onclick="setHomeYear(' + y + ')">' + y + '</div>').join('');
+  const yearReceipts = homeReceipts.filter(r => homeItemYear(r) === year);
+  const yearSettlements = settlements.filter(s => homeItemYear(s) === year);
   const receiptExpenses = yearReceipts.filter(receiptCounts).reduce((s,r) => s + r.amount, 0);
   const settlementDeductions = yearSettlements.reduce((s,sv) => {
     let total = sv.totalDeductions ? parseFloat(sv.totalDeductions) : (sv.deductions||[]).filter(d=>!d.skip && parseFloat(d.amount||0)>0).reduce((a,d)=>a+parseFloat(d.amount||0),0);
